@@ -168,6 +168,9 @@ cp "$FIXTURES/data.json"             "$OUT/$SCOPE/$SCOPE-data.json"
 cp "$FIXTURES/robots.txt"            "$OUT/$SCOPE/robots.txt"
 cp "$FIXTURES/sitemap.xml"           "$OUT/$SCOPE/sitemap.xml"
 cp "$TMP_DIR/craft.json"             "$OUT/$SCOPE/$SCOPE-bird-craftjs.json"
+cp "$TMP_DIR/craft.txt"              "$OUT/$SCOPE/$SCOPE-bird-craftjs"
+cp "$TMP_DIR/craft-routes.txt"       "$OUT/$SCOPE/$SCOPE-ROUTES"
+printf '{"findings":[{"description":"Total price discount voucher"}]}\n' > "$OUT/$SCOPE/$SCOPE-bird-final-findings.json"
 printf '%s\n' "http://127.0.0.1:$PORT/index.html" > "$OUT/$SCOPE/$SCOPE-FULL-URLs"
 
 python3 "$ROOT_DIR/bird-ai-analysis.py" \
@@ -210,6 +213,11 @@ check({"html", "json", "xml", "css"} <= kinds, f"tipos analisados: {', '.join(so
 check(any(item.get("sinks") for item in files), "sinks de cliente classificados por arquivo")
 check(any(item.get("technology") for item in files), "tecnologias identificadas por arquivo")
 check(all("risk_band" in item for item in files), "faixa de risco presente em todos os arquivos")
+DERIVED = ("-bird-craftjs", "-bird-craftjs.json", "-bird-final-findings.json", "-ROUTES", "-ROUTES-FUZZ")
+check(not any(item["path"].endswith(DERIVED) for item in files),
+      "relatórios da própria suíte fora da segunda leitura")
+check(coverage.get("files_processed", 0) == coverage.get("text_files_total", -1),
+      "contagem de cobertura ignora os relatórios derivados")
 check(sorted(summary.get("by_theme") or {}) != [], "temas atribuídos aos arquivos")
 check((data.get("coverage") or {}).get("deep_files_scanned", 0) > 0, "cobertura da leitura profunda registrada")
 sys.exit(1 if failures else 0)

@@ -414,6 +414,14 @@ estático) e `external_hosts` (domínios de terceiros citados no código).
 O JSON do Bird-CraftJS é importado diretamente (`ingest_craftjs_payload`), preservando
 a política de host do produtor e evitando reprocessar as mesmas strings.
 
+Os **relatórios gerados pela própria suíte** (`*-bird-craftjs`, `*-bird-craftjs.json`,
+`*-bird-final-findings.json`, `*-bird-ai-*`, `*-ROUTES`, `*-ROUTES-FUZZ`) não entram na
+segunda leitura: são derivados da evidência, não evidência. Analisá-los duplicava
+achados e injetava ruído — por exemplo, a palavra "Total" do resumo de desempenho
+virava sinal de "preço/desconto" e os hosts citados na seção de referências externas
+apareciam como "terceiros" do arquivo. Eles ficam registrados no manifest com
+`derived: true` e motivo, e o JSON do Bird-CraftJS continua sendo importado.
+
 ### Segunda leitura (visão profunda)
 
 Depois da triagem, a IA faz uma **segunda leitura de todos os arquivos textuais** que o

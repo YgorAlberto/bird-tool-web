@@ -1436,6 +1436,25 @@ def serialized_technologies(index: dict[tuple[str, str, str], dict[str, Any]]) -
     } for row in index.values()), key=lambda row: (row["host"], row["name"].lower(), row["version"]))
 
 
+# Relatórios gerados pela própria suíte: são derivados da evidência, não evidência.
+# Reanalisá-los duplica achados e injeta ruído (ex.: a palavra "Total" do resumo de
+# desempenho virava sinal de "preço/desconto").
+DERIVED_OUTPUT_SUFFIXES = (
+    "-bird-craftjs",
+    "-bird-craftjs.json",
+    "-bird-final-findings.json",
+    "-bird-ai-findings.json",
+    "-bird-ai-manifest.json",
+    "-bird-ai.log",
+    "-ROUTES",
+    "-ROUTES-FUZZ",
+)
+
+
+def is_derived_output(name: str) -> bool:
+    return any(name.endswith(suffix) for suffix in DERIVED_OUTPUT_SUFFIXES)
+
+
 def is_text_file(path: Path) -> tuple[bool, str]:
     """Aceita todo arquivo textual com dado útil; rejeita mídia e binários."""
     suffix = path.suffix.lower()
@@ -2608,6 +2627,16 @@ def main() -> int:
     for index, path in enumerate(candidates, 1):
         allowed, reason = is_text_file(path)
         entry = {"path": str(path.relative_to(out_dir)), "bytes": path.stat().st_size, "processed": False, "reason": reason, "semantic_candidate": False}
+        if is_derived_output(path.name):
+            entry["derived"] = True
+            if path.name.endswith("-bird-craftjs.json"):
+                # Este é importado estruturadamente mais abaixo, mas nunca passa
+                # pela segunda leitura nem por re-extração de texto.
+                entry["reason"] = "importado do Bird-CraftJS (não é evidência)"
+            else:
+                entry["reason"] = "relatório da própria suíte; não é evidência"
+                manifest.append(entry)
+                continue
         manifest.append(entry)
         if not allowed:
             continue
@@ -2644,6 +2673,12 @@ def main() -> int:
                 craftjs_payload, entry["path"], scope, api_index, link_index
             )
             entry["craftjs_import"] = {"endpoints": imported_endpoints, "links": imported_links}
+            entry["processed"] = True
+            entry["reason"] = ""
+            files_processed += 1
+            bytes_processed += len(raw)
+            print(f"[{index}/{len(candidates)}] {entry['path']} · importado (sem segunda leitura)", flush=True)
+            continue
         else:
             extract_api_endpoints(text, entry["path"], scope, declared_base, api_index)
             extract_static_links(text, entry["path"], scope, kind, link_index, api_index)
