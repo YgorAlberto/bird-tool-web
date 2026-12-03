@@ -1,0 +1,4 @@
+User-agent: *
+Disallow: /api/v7/private
+Disallow: /administrator
+Sitemap: /sitemap.xml

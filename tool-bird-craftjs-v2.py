@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Bird-CraftJS: análise estática de páginas, bundles JavaScript e source maps em escopo."""
+"""Bird-CraftJS: análise estática de páginas, bundles JS, JSON, XML, CSS e source maps em escopo.
+
+Modelo de saída (v3.2):
+  * a rota é a unidade primária ("/api/v1/orders/:id?expand=");
+  * o host só é preenchido quando existe evidência no próprio código
+    (URL absoluta ou baseURL declarada), nunca por dedução da origem do arquivo;
+  * rotas sem host são reportadas como rotas relativas e o curl usa o marcador HOST;
+  * links/rotas encontrados estaticamente em HTML, JSON, XML, CSS, robots e JS
+    são inventariados separadamente dos endpoints.
+"""
 
 import argparse
 import hashlib
+import html as html_lib
 import ipaddress
 import json
 import math
@@ -14,12 +24,13 @@ import stat
 import sys
 import threading
 import time
+from bisect import bisect_right
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import unquote, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urljoin, urlparse, urlunparse
 
 try:
     import requests
@@ -46,32 +57,123 @@ except ImportError:
     Fore = Style = _NoColor()
 
 
-TOOL_VERSION = "3.1"
+TOOL_VERSION = "3.2"
 DEFAULT_OUTPUT = "output-craftjs.txt"
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024
+DEFAULT_MAX_LINKS = 20000
 BACKTICK = chr(96)
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
-STATIC_EXTENSIONS = {
-    ".avif", ".bmp", ".css", ".eot", ".gif", ".ico", ".jpeg", ".jpg", ".mp3",
-    ".mp4", ".pdf", ".png", ".svg", ".ttf", ".webp", ".woff", ".woff2",
+
+# ---------------------------------------------------------------------------
+# Classificação de arquivos
+# ---------------------------------------------------------------------------
+
+# Mídia/visual: nunca analisado por padrão (não carrega rotas úteis).
+MEDIA_EXTENSIONS = {
+    ".avif", ".bmp", ".gif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".webp",
+    ".tif", ".tiff", ".heic", ".mp3", ".mp4", ".m4a", ".m4v", ".avi", ".mov",
+    ".mkv", ".webm", ".wav", ".ogg", ".oga", ".flac", ".aac", ".wmv", ".flv",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot", ".map.gz",
 }
+
+# Binários/documentos compactados: sem texto analisável.
+BINARY_EXTENSIONS = {
+    ".pdf", ".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".tar",
+    ".jar", ".war", ".ear", ".exe", ".dll", ".so", ".dylib", ".bin", ".class",
+    ".pyc", ".o", ".a", ".lib", ".msi", ".deb", ".rpm", ".apk", ".ipa", ".dmg",
+    ".iso", ".wasm", ".swf", ".sqlite", ".db",
+}
+
+# Tudo o que costuma carregar rota, link ou configuração.
+TEXT_EXTENSIONS = {
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".map", ".json", ".jsonld",
+    ".webmanifest", ".html", ".htm", ".xhtml", ".shtml", ".php", ".asp",
+    ".aspx", ".jsp", ".do", ".action", ".txt", ".md", ".markdown", ".xml",
+    ".xsl", ".xslt", ".rss", ".atom", ".svgz", ".yml", ".yaml", ".ini",
+    ".conf", ".cfg", ".config", ".properties", ".env", ".csv", ".tsv", ".sql",
+    ".graphql", ".gql", ".proto", ".sh", ".py", ".rb", ".pl", ".log", ".bak",
+    ".old", ".save", ".orig", ".sqlite3", ".lock", ".css", ".scss", ".sass",
+    ".less", ".vue", ".svelte", ".astro", ".toml", ".htaccess",
+}
+TEXT_EXTENSIONS.update({".well-known", ".pem", ".crt", ".key"})
+
+JS_EXTENSIONS = {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"}
+TARGET_LIST_EXTENSIONS = {".list", ".lst", ".urls", ".targets"}
+SOURCE_MAP_EXTENSIONS = {".map"}
+DOCUMENT_EXTENSIONS = TEXT_EXTENSIONS
+
 API_PREFIXES = (
-    "/api", "/rest", "/graphql", "/gql", "/rpc", "/oauth", "/auth",
-    "/openid", "/.well-known", "/swagger", "/actuator", "/v1/", "/v2/",
-    "/v3/", "/internal/", "/admin/api",
+    "/api", "/rest", "/graphql", "/gql", "/rpc", "/oauth", "/auth", "/session",
+    "/openid", "/.well-known", "/swagger", "/api-docs", "/openapi", "/actuator",
+    "/v1/", "/v2/", "/v3/", "/v4/", "/internal/", "/admin/api", "/backend/",
+    "/service/", "/services/", "/gateway/",
 )
+
+# Rotas que valem como endpoint mesmo sem prefixo de API.
+INTERESTING_ROUTE_MARKERS = (
+    "admin", "login", "signin", "sign-in", "logout", "auth", "oauth", "openid",
+    "token", "refresh", "session", "sso", "upload", "download", "export",
+    "import", "internal", "private", "debug", "config", "settings", "graphql",
+    "rest", "rpc", "billing", "payment", "order", "invoice", "webhook",
+    "callback", "reset", "password", "register", "invite", "profile", "account",
+    "subscription", "checkout", "license", "feature-flag", "metrics", "health",
+    "status", "search", "query", "report", "permission", "role", "tenant",
+)
+
+# Extensões que não são endpoints nem links úteis (assets de código/estilo).
+SCRIPT_STYLE_EXTENSIONS = {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".css", ".scss", ".sass", ".less", ".map"}
+
+# Origens que representam uma requisição real observada no código: a rota é
+# aceita mesmo sem prefixo de API (é um pedido HTTP concreto, não um palpite).
+EXTRA_HOST_SKIP = {
+    "www.w3.org", "w3.org", "www.sitemaps.org", "sitemaps.org", "purl.org",
+    "schema.org", "ns.adobe.com", "www.w3.org/2000/svg",
+}
+
+REAL_REQUEST_KINDS = {
+    "request-call", "xml-http-request", "jquery-ajax", "websocket",
+    "eventsource", "server-route", "html-form",
+}
+
+URL_KEY_NAMES = {
+    "url", "uri", "href", "link", "path", "route", "endpoint", "api",
+    "apiurl", "api_url", "baseurl", "base_url", "action", "src", "to",
+    "redirect", "callback", "webhook", "target", "dest", "destination",
+    "next", "returnurl", "return_url", "location",
+}
+
+QUERY_SECRET_RE = re.compile(
+    r"(?:^|_)(?:token|key|secret|pass|password|auth|session|sig|signature|jwt|access|refresh|code)(?:$|_)",
+    re.I,
+)
+
 CONFIDENCE_RANK = {"low": 1, "medium": 2, "high": 3}
+HOST_SOURCE_LABEL = {
+    "explicit": "URL absoluta no código",
+    "html-relative": "action/href relativo resolvido pela URL do documento (semântica HTML)",
+    "declared-base": "baseURL declarada no cliente",
+    "declared-base-relative": "baseURL relativa declarada no cliente",
+    "source-document": "origem do documento (modo --assume-source-origin)",
+    "unresolved": "host não determinado",
+}
+
 FINDING_GUIDANCE = {
     "AWS Access Key": "Confirme o proprietário e valide identidade/permissões somente no ambiente autorizado; depois rotacione a chave.",
     "Google API Key": "Verifique restrições de origem, APIs habilitadas e cotas; rotacione se a chave não deveria ser pública.",
+    "Google OAuth Client ID": "Identificador público por natureza; confira se os domínios autorizados no console Google estão restritos ao escopo.",
     "GitHub Token": "Valide o escopo do token de forma autorizada e revogue-o imediatamente se estiver ativo.",
+    "GitLab Token": "Valide o escopo do token de forma autorizada e revogue-o imediatamente se estiver ativo.",
     "Slack Token": "Confirme workspace e escopos sem enviar mensagens; revogue o token exposto.",
     "Stripe Secret Key": "Não realize transações; confirme ambiente e rotacione a credencial no painel autorizado.",
+    "OpenAI/Anthropic Key": "Trate como comprometida; verifique consumo e rotacione no provedor.",
+    "Hugging Face Token": "Confirme permissões do token e rotacione no provedor.",
+    "Mapbox Token": "Confira restrições de URL/cotas e rotacione se não for destinada ao cliente.",
     "Database URI": "Não conecte sem autorização explícita; remova a URI do cliente e rotacione as credenciais.",
     "JDBC Connection": "Revise host, usuário e segredo expostos; valide conectividade apenas no escopo autorizado.",
     "Webhook": "Evite publicar mensagens de teste; confirme o destino e revogue o webhook exposto.",
     "Generic Credential": "Identifique o serviço consumidor, valide o escopo e rotacione o segredo.",
     "Bearer Token": "Decodifique localmente quando aplicável, confira expiração/escopos e não reutilize fora do teste autorizado.",
+    "Basic Auth em URL": "Trate a credencial como comprometida, confirme o serviço e rotacione-a.",
     "Private Key": "Trate como comprometida, remova do bundle e substitua o par de chaves.",
     "Cloud Storage": "Verifique políticas de leitura/listagem sem alterar ou enviar objetos.",
     "Admin/Debug Route": "Teste acesso e exposição de metadados sem executar ações administrativas.",
@@ -97,31 +199,47 @@ USER_AGENTS = [
     "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0",
 ]
 
+# (categoria, regex, severidade, descrição, secreto, ruído)
 FINDING_PATTERNS = [
-    ("AWS Access Key", re.compile(r"\b(?:A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}\b"), "critical", "Possível identificador de credencial AWS exposto.", True),
-    ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "high", "Possível chave de API Google exposta.", True),
-    ("GitHub Token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{36,}\b"), "critical", "Possível token GitHub exposto.", True),
-    ("Slack Token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{20,}\b"), "high", "Possível token Slack exposto.", True),
-    ("Stripe Secret Key", re.compile(r"\bsk_(?:live|test)_[0-9A-Za-z]{24,}\b"), "critical", "Possível chave secreta Stripe exposta.", True),
-    ("SendGrid Key", re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b"), "critical", "Possível chave SendGrid exposta.", True),
-    ("Twilio Key", re.compile(r"\bSK[0-9a-fA-F]{32}\b"), "high", "Possível chave de API Twilio exposta.", True),
-    ("Telegram Bot Token", re.compile(r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b"), "high", "Possível token de bot Telegram exposto.", True),
-    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_.+/=-]*\b"), "high", "Token JWT encontrado no cliente.", True),
-    ("Private Key", re.compile(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"), "critical", "Marcador de chave privada encontrado.", True),
-    ("Database URI", re.compile(r"\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|mssql|sqlserver)://[^\s\"'<>]+", re.I), "critical", "String de conexão de banco de dados encontrada.", True),
-    ("JDBC Connection", re.compile(r"\bjdbc:[a-z0-9]+:[^\s\"'<>]+", re.I), "high", "String de conexão JDBC encontrada.", True),
-    ("Webhook", re.compile(r"https://(?:hooks\.slack\.com|discord(?:app)?\.com/api/webhooks|outlook\.office\.com/webhook)/?[^\s\"'<>]*", re.I), "high", "Webhook potencialmente utilizável encontrado.", True),
-    ("Cloud Storage", re.compile(r"(?:https?://)?(?:[a-z0-9.-]+\.s3[.-][a-z0-9.-]*\.amazonaws\.com|[a-z0-9.-]+\.blob\.core\.windows\.net|[a-z0-9.-]+\.storage\.googleapis\.com)", re.I), "medium", "Endpoint de armazenamento em nuvem encontrado.", False),
-    ("Generic Credential", re.compile(r"""(?ix)\b(?:password|passwd|secret|client_secret|api[_-]?key|auth[_-]?token)[\"']?\s*[:=]\s*[\"'](?P<value>[^\"'\r\n]{6,})[\"']"""), "high", "Valor semelhante a segredo hardcoded encontrado.", True),
-    ("Bearer Token", re.compile(r"""(?ix)\bAuthorization[\"']?\s*[:=]\s*[\"']Bearer\s+(?P<value>[^\"'\s]{8,})"""), "high", "Bearer token hardcoded encontrado.", True),
-    ("CI/CD Config", re.compile(r"(?:\.gitlab-ci\.ya?ml|Jenkinsfile|\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml|bitbucket-pipelines\.ya?ml)", re.I), "medium", "Referência a arquivo de pipeline encontrada.", False),
-    ("Admin/Debug Route", re.compile(r"(?:/actuator(?:/[^\"'\s]*)?|/server-status|/console|/swagger-ui(?:/[^\"'\s]*)?|/graphql|/phpinfo\.php|/env)\b", re.I), "medium", "Rota administrativa, de documentação ou debug encontrada.", False),
-    ("Debug Parameter", re.compile(r"[?&](?:debug=true|test=1|admin=1|show_errors=true)\b", re.I), "medium", "Parâmetro que pode alterar o fluxo ou habilitar debug.", False),
-    ("Filesystem Path", re.compile(r"(?:/(?:var/www|home|usr/local)/[A-Za-z0-9_./-]+|[C-Z]:\\[A-Za-z0-9_ .\\-]+)"), "low", "Possível caminho absoluto do sistema de arquivos encontrado.", False),
-    ("Email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "info", "Endereço de e-mail encontrado.", False),
-    ("IPv4", re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"), "info", "Endereço IPv4 encontrado.", False),
+    ("AWS Access Key", re.compile(r"\b(?:A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}\b"), "critical", "Possível identificador de credencial AWS exposto.", True, False),
+    ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "high", "Possível chave de API Google exposta.", True, False),
+    ("Google OAuth Client ID", re.compile(r"\b[0-9]{10,14}-[a-z0-9]{20,40}\.apps\.googleusercontent\.com\b"), "info", "Client ID OAuth público encontrado.", False, True),
+    ("GitHub Token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{36,}\b"), "critical", "Possível token GitHub exposto.", True, False),
+    ("GitLab Token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"), "critical", "Possível token GitLab exposto.", True, False),
+    ("Slack Token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{20,}\b"), "high", "Possível token Slack exposto.", True, False),
+    ("Stripe Secret Key", re.compile(r"\bsk_(?:live|test)_[0-9A-Za-z]{24,}\b"), "critical", "Possível chave secreta Stripe exposta.", True, False),
+    ("SendGrid Key", re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b"), "critical", "Possível chave SendGrid exposta.", True, False),
+    ("Twilio Key", re.compile(r"\bSK[0-9a-fA-F]{32}\b"), "high", "Possível chave de API Twilio exposta.", True, False),
+    ("Telegram Bot Token", re.compile(r"\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b"), "high", "Possível token de bot Telegram exposto.", True, False),
+    ("OpenAI/Anthropic Key", re.compile(r"\b(?:sk-proj-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,})\b"), "high", "Possível chave de API de provedor LLM exposta.", True, False),
+    ("Hugging Face Token", re.compile(r"\bhf_[A-Za-z0-9]{30,}\b"), "high", "Possível token Hugging Face exposto.", True, False),
+    ("Mapbox Token", re.compile(r"\bpk\.[A-Za-z0-9._-]{50,}\b"), "medium", "Possível token público Mapbox encontrado.", True, False),
+    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_.+/=-]*\b"), "high", "Token JWT encontrado no cliente.", True, False),
+    ("Private Key", re.compile(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"), "critical", "Marcador de chave privada encontrado.", True, False),
+    ("Database URI", re.compile(r"\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|mssql|sqlserver|clickhouse|amqp)://[^\s\"'<>]+", re.I), "critical", "String de conexão de banco de dados encontrada.", True, False),
+    ("JDBC Connection", re.compile(r"\bjdbc:[a-z0-9]+:[^\s\"'<>]+", re.I), "high", "String de conexão JDBC encontrada.", True, False),
+    ("Webhook", re.compile(r"https://(?:hooks\.slack\.com|discord(?:app)?\.com/api/webhooks|outlook\.office\.com/webhook)/?[^\s\"'<>]*", re.I), "high", "Webhook potencialmente utilizável encontrado.", True, False),
+    ("Cloud Storage", re.compile(r"(?:https?://)?(?:[a-z0-9.-]+\.s3[.-][a-z0-9.-]*\.amazonaws\.com|[a-z0-9.-]+\.blob\.core\.windows\.net|[a-z0-9.-]+\.storage\.googleapis\.com)", re.I), "medium", "Endpoint de armazenamento em nuvem encontrado.", False, False),
+    ("Basic Auth em URL", re.compile(r"\bhttps?://(?P<value>[^\s/:@\"'<>]{2,80}:[^\s/@\"'<>]{3,120}@[^\s\"'<>]+)", re.I), "high", "Credencial embutida em URL encontrada.", True, False),
+    ("Generic Credential", re.compile(r"""(?ix)\b(?:password|passwd|secret|client_secret|api[_-]?key|auth[_-]?token|x-api-key)[\"']?\s*[:=]\s*[\"'](?P<value>[^\"'\r\n]{6,})[\"']"""), "high", "Valor semelhante a segredo hardcoded encontrado.", True, False),
+    ("Bearer Token", re.compile(r"""(?ix)\bAuthorization[\"']?\s*[:=]\s*[\"']Bearer\s+(?P<value>[^\"'\s]{8,})"""), "high", "Bearer token hardcoded encontrado.", True, False),
+    ("CI/CD Config", re.compile(r"(?:\.gitlab-ci\.ya?ml|Jenkinsfile|\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml|bitbucket-pipelines\.ya?ml)", re.I), "medium", "Referência a arquivo de pipeline encontrada.", False, True),
+    ("Admin/Debug Route", re.compile(r"(?:/actuator(?:/[^\"'\s]*)?|/server-status|/console|/swagger-ui(?:/[^\"'\s]*)?|/graphql|/phpinfo\.php|/env)\b", re.I), "medium", "Rota administrativa, de documentação ou debug encontrada.", False, False),
+    ("Debug Parameter", re.compile(r"[?&](?:debug=true|test=1|admin=1|show_errors=true)\b", re.I), "medium", "Parâmetro que pode alterar o fluxo ou habilitar debug.", False, False),
+    ("Filesystem Path", re.compile(r"(?:/(?:var/www|home|usr/local)/[A-Za-z0-9_./-]+|[C-Z]:\\[A-Za-z0-9_ .\\-]+)"), "low", "Possível caminho absoluto do sistema de arquivos encontrado.", False, True),
+    ("Email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "info", "Endereço de e-mail encontrado.", False, True),
+    ("IPv4", re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"), "info", "Endereço IPv4 encontrado.", False, True),
 ]
+NOISE_CATEGORIES = {"Email", "Filesystem Path", "CI/CD Config", "Google OAuth Client ID", "Subdomínio relacionado"}
 
+
+def is_noise_finding(category):
+    return category in NOISE_CATEGORIES or category.startswith("IPv4")
+
+
+# ---------------------------------------------------------------------------
+# Modelos
+# ---------------------------------------------------------------------------
 
 @dataclass
 class ScanItem:
@@ -143,6 +261,41 @@ class Endpoint:
     auth_hint: bool = False
     dynamic: bool = False
     sources: set[str] = field(default_factory=set)
+    route: str = ""
+    host: str = ""
+    scheme: str = ""
+    host_source: str = ""
+    query_params: tuple[str, ...] = ()
+    path_params: tuple[str, ...] = ()
+    headers_hint: tuple[str, ...] = ()
+    references: tuple[str, ...] = ()
+    group: str = ""
+
+    def __post_init__(self):
+        if not self.sources:
+            self.sources.add(self.source)
+        if not self.route:
+            self.route = route_part_of(self.url)
+        if not self.path_params:
+            self.path_params = tuple(
+                dict.fromkeys(re.findall(r":([A-Za-z0-9_]+)", self.route.split("?", 1)[0]))
+            )
+        if not self.query_params:
+            query = self.route.split("?", 1)[1] if "?" in self.route else ""
+            self.query_params = tuple(dict.fromkeys(parse_qs_keys(query)))
+        if not self.references:
+            self.references = (self.source,)
+        if not self.group:
+            self.group = "api" if (self.host or looks_like_api(self.route)) else "page"
+
+
+@dataclass
+class LinkItem:
+    value: str
+    kind: str
+    source: str
+    external: bool = False
+    sources: set[str] = field(default_factory=set)
 
     def __post_init__(self):
         if not self.sources:
@@ -157,6 +310,12 @@ class Finding:
     description: str
     secret: bool
     sources: set[str] = field(default_factory=set)
+    noise: bool = False
+    references: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if not self.sources:
+            self.sources.add("")
 
 
 @dataclass
@@ -179,6 +338,10 @@ class ScanTiming:
     total_seconds: float = 0.0
     size: int = 0
 
+
+# ---------------------------------------------------------------------------
+# Utilidades de texto e JS
+# ---------------------------------------------------------------------------
 
 def clean_whitespace(value):
     return re.sub(r"\s+", " ", value or "").strip()
@@ -215,9 +378,21 @@ def is_likely_secret(value):
     return token_shape or entropy >= 3.2
 
 
+def looks_secretish(value):
+    if not value or len(value) < 12:
+        return False
+    if len(value) > 40:
+        return True
+    if re.fullmatch(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_./+=-]*", value):
+        return True
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]{28,}", value) and bool(re.search(r"[0-9]", value)) and bool(re.search(r"[A-Za-z]", value)):
+        return True
+    return False
+
+
 def has_unresolved_url_syntax(value):
     decoded = unquote(unquote(value)).lower()
-    return any(marker in decoded for marker in ("{{", "}}", "${", "'+", "\"+", ".concat(", "<%", "%7b%7b"))
+    return any(marker in decoded for marker in ("{{", "}}", "${", "'+", "\"+", ".concat(", "<%", "%7b%7b", "[object"))
 
 
 def mask_secret(value):
@@ -350,7 +525,7 @@ def read_expression(text, start, delimiters=(";", "\n", ","), max_chars=8192):
 
 
 def iter_js_strings(text, max_length=2048):
-    """Itera strings JS em tempo linear, evitando backtracking em bundles grandes."""
+    """Itera strings JS em tempo linear com a posição inicial (base 0)."""
     index, text_length = 0, len(text)
     while index < text_length:
         quote = text[index]
@@ -368,7 +543,7 @@ def iter_js_strings(text, max_length=2048):
                 escaped = True
             elif char == quote:
                 if index - start <= max_length:
-                    yield quote, text[start:index]
+                    yield quote, text[start:index], start
                 index += 1
                 break
             elif char in "\r\n" and quote != BACKTICK:
@@ -389,14 +564,371 @@ def strip_wrapping_parentheses(expression):
     return expression
 
 
+_LINE_INDEX_CACHE: dict[int, tuple[str, list[int]]] = {}
+
+
+def _line_positions(content):
+    """Cacheia as posições de quebra de linha por objeto de conteúdo (evita O(n) por chamada)."""
+    entry = _LINE_INDEX_CACHE.get(id(content))
+    if entry is not None and entry[0] is content:
+        return entry[1]
+    positions = [match.start() for match in re.finditer("\n", content)]
+    if len(_LINE_INDEX_CACHE) > 8:
+        _LINE_INDEX_CACHE.clear()
+    _LINE_INDEX_CACHE[id(content)] = (content, positions)
+    return positions
+
+
+def source_line(content, position):
+    try:
+        position = max(0, int(position))
+    except (TypeError, ValueError):
+        return 0
+    return bisect_right(_line_positions(content), position) + 1
+
+
+def source_reference(source, content, position):
+    line = source_line(content, position)
+    return f"{source}#L{line}" if line else source
+
+
+# ---------------------------------------------------------------------------
+# Rotas: normalização, limpeza e resolução de host
+# ---------------------------------------------------------------------------
+
+DYNAMIC_PATTERNS = (
+    re.compile(r"\$\{[^{}]{0,200}\}"),
+    re.compile(r"\{\{[^{}]{0,200}\}\}"),
+    re.compile(r"\{[^{}]{0,200}\}"),
+    re.compile(r"<[^<>]{1,60}>"),
+)
+MIME_LIKE_RE = re.compile(
+    r"^(?:application|text|image|audio|video|font|multipart|message|model|charset)"
+    r"\s*/\s*[a-z0-9.+\-]+\s*(?:;|$)",
+    re.I,
+)
+BARE_BASE_RE = re.compile(
+    r"^/(?:api|rest|graphql|gql|rpc|oauth|session|auth|backend|service|services|"
+    r"gateway|internal|admin|v\d+)(?:/v\d+)?$",
+    re.I,
+)
+TRAILING_PATH_RE = re.compile(r"[,;:=+&@!$|^~\]\[)(]+$")
+
+
+def param_name(value):
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "")).strip("_")
+    if not name or name.isdigit() or len(name) > 40:
+        return "id"
+    return name
+
+
+def normalize_dynamic_segments(value):
+    if not value:
+        return value
+    value = value.replace("%7B", "{").replace("%7b", "{").replace("%7D", "}").replace("%7d", "}")
+
+    def replace(match):
+        token = match.group(0)
+        inner = token
+        for opener, closer in (("${", "}"), ("{{", "}}"), ("{", "}"), ("<", ">")):
+            if inner.startswith(opener) and inner.endswith(closer) and len(inner) >= len(opener) + len(closer):
+                inner = inner[len(opener):len(inner) - len(closer)]
+                break
+        # usa o último segmento do identificador: ${user.profile.id} -> :id
+        leaf = re.split(r"[.\s\[\]()]+", inner.strip())[-1] if inner.strip() else ""
+        return ":" + param_name(leaf)
+
+    for _ in range(3):
+        previous = value
+        for pattern in DYNAMIC_PATTERNS:
+            value = pattern.sub(replace, value)
+        if value == previous:
+            break
+    return value
+
+
+def split_absolute(value):
+    match = re.match(r"^(https?|wss?)://([^/?#]+)(.*)$", value, re.I)
+    if match:
+        return match.group(1).lower(), match.group(2).lower(), match.group(3) or "/"
+    if value.startswith("//"):
+        match = re.match(r"^//([^/?#]+)(.*)$", value)
+        if match:
+            return "https", match.group(1).lower(), match.group(2) or "/"
+    return "", "", value
+
+
+def clean_query(query, max_params=8):
+    if not query:
+        return ""
+    pairs, seen = [], set()
+    for chunk in query.split("&"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        key, _, value = chunk.partition("=")
+        key = re.sub(r"[^A-Za-z0-9_.\[\]-]", "", unquote(key))
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        value = value.split("#", 1)[0]
+        if QUERY_SECRET_RE.search(key) or looks_secretish(value) or re.search(r"[<>{}\"'\\\s]", value):
+            value = ""
+        elif len(value) > 40:
+            value = value[:40]
+        pairs.append(f"{key}={value}" if value or "=" in chunk else key)
+        if len(pairs) >= max_params:
+            break
+    return "&".join(pairs)
+
+
+def normalize_path(path, allow_root=False):
+    """Converte uma expressão já resolvida em rota limpa. Retorna None se inválida."""
+    path = normalize_dynamic_segments(path)
+    path = path.replace("\\", "/")
+    fragment_cut = path.split("#", 1)[0]
+    path, _, query = fragment_cut.partition("?")
+    if not path and allow_root:
+        path = "/"
+    path = re.sub(r";(?:jsessionid|phpsessid|sid)=[^/?#;]*", "", path, flags=re.I)
+    path = re.sub(r"/{2,}", "/", path)
+    if not path.startswith("/"):
+        if "/" not in path:
+            return None
+        path = "/" + path.lstrip("./")
+    path = TRAILING_PATH_RE.sub("", path)
+    if path != "/":
+        path = path.rstrip("/") or "/"
+    if re.search(r"[{}\"'<>\\\s\x00-\x1f]", path):
+        return None
+    if "%" in path and not re.fullmatch(r"(?:[^%]|%[0-9A-Fa-f]{2})*", path):
+        return None
+    if len(path) > 700 or path.count("/") > 18:
+        return None
+    if path in {"/", ""}:
+        if not allow_root:
+            return None
+        path = "/"
+    if path.startswith("/."):
+        return None
+    query = clean_query(query)
+    return f"{path}?{query}" if query else path
+
+
+def clean_route(value, max_length=1024):
+    """Limpa um candidato e devolve URL absoluta (com host) ou rota com host omitido."""
+    if not value or not isinstance(value, str):
+        return None
+    value = html_lib.unescape(str(value))
+    if len(value) > max_length * 3:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    value = value.replace("\\/", "/")
+    value = decode_js_string(value)
+    value = value.strip().strip("\"'`")
+    lowered = value.lower()
+    if lowered.startswith(("data:", "javascript:", "mailto:", "tel:", "blob:", "about:", "chrome:", "file:", "#")):
+        return None
+    # Sintaxe de template não resolvida por outro motor (ex.: Python/JSP).
+    if "<%" in value or "%>" in value or ".concat(" in value or "[object " in value:
+        return None
+    # Valores que parecem MIME/constante e não rota (application/json, text/html...).
+    if MIME_LIKE_RE.match(value):
+        return None
+    # Normaliza ${expr}, {expr}, {{expr}} e <expr> para :param antes de cortar lixo.
+    value = normalize_dynamic_segments(value)
+    # corta em caracteres que denunciam scraping (espaço, aspas, tags)
+    value = re.split(r"[\s\"'`<>\\\x00-\x1f]", value)[0]
+    if not value:
+        return None
+    scheme, host, rest = split_absolute(value)
+    path = normalize_path(rest, allow_root=bool(host))
+    if path is None:
+        return None
+    if host:
+        if not re.fullmatch(r"[a-z0-9.\-:\[\]]+", host):
+            return None
+        return f"{scheme}://{host}{path}"
+    return path
+
+
+def route_part_of(value):
+    scheme, host, rest = split_absolute(value or "")
+    return rest or "/"
+
+
+def parse_qs_keys(query):
+    if not query:
+        return []
+    keys = []
+    for chunk in query.split("&"):
+        key = chunk.split("=", 1)[0]
+        if key:
+            keys.append(key)
+    return keys
+
+
+def join_route(base_route, route):
+    base_route = (base_route or "").strip()
+    if not base_route or base_route == "/":
+        return route
+    if not route.startswith("/"):
+        route = "/" + route
+    base = base_route.rstrip("/")
+    if route == base or route.startswith(base + "/"):
+        return route
+    return base + route
+
+
+def resolve_candidate(candidate, document_url=None, declared_base=None, assume_origin=False):
+    """Resolve um candidato preservando a rota e sem inventar host."""
+    route_value = clean_route(candidate)
+    if not route_value and declared_base:
+        bare = str(candidate or "").strip().strip("\"'`")
+        if re.fullmatch(r"[A-Za-z0-9_.~-]{1,64}", bare):
+            route_value = clean_route("/" + bare)
+    if not route_value:
+        return None
+    scheme, host, path_part = split_absolute(route_value)
+    if host:
+        return {
+            "route": path_part,
+            "host": host,
+            "scheme": scheme,
+            "host_source": "explicit",
+            "url": f"{scheme}://{host}{path_part}",
+        }
+    base_value = clean_route(declared_base) if declared_base else None
+    if base_value:
+        base_scheme, base_host, base_path = split_absolute(base_value)
+        merged = join_route(base_path, path_part)
+        if base_host:
+            return {
+                "route": merged,
+                "host": base_host,
+                "scheme": base_scheme,
+                "host_source": "declared-base",
+                "url": f"{base_scheme}://{base_host}{merged}",
+            }
+        return {
+            "route": merged,
+            "host": "",
+            "scheme": "",
+            "host_source": "declared-base-relative",
+            "url": merged,
+        }
+    if assume_origin and document_url:
+        parsed = urlparse(document_url)
+        if parsed.netloc:
+            active = parsed.scheme if parsed.scheme in {"http", "https"} else "https"
+            return {
+                "route": path_part,
+                "host": parsed.netloc.lower(),
+                "scheme": active,
+                "host_source": "source-document",
+                "url": f"{active}://{parsed.netloc.lower()}{path_part}",
+            }
+    return {"route": path_part, "host": "", "scheme": "", "host_source": "unresolved", "url": path_part}
+
+
+def looks_like_api(candidate, contextual=False):
+    value = (candidate or "").strip()
+    if not value or len(value) > 2048:
+        return False
+    lowered = value.lower()
+    if lowered.startswith(("data:", "javascript:", "mailto:", "tel:", "#")):
+        return False
+    path = lowered.split("?", 1)[0]
+    if not path:
+        return False
+    extension = Path(path).suffix.lower()
+    if extension and (extension in MEDIA_EXTENSIONS or extension in BINARY_EXTENSIONS or extension in SCRIPT_STYLE_EXTENSIONS):
+        return False
+    if any(prefix in path for prefix in API_PREFIXES):
+        return True
+    if re.search(r"/v[1-9](?:/|$)", path):
+        return True
+    if contextual:
+        if re.search(r"(?:https?|wss?)://", value, re.I):
+            return True
+        if re.search(r":(?:[a-z_][a-z0-9_]*)", path):
+            return True
+        return "/" in path
+    return False
+
+
+def enclosing_object(content, position, limit=4096):
+    """Retorna o corpo do objeto literal que envolve a posição, se houver."""
+    start = max(0, position - limit)
+    open_index = content.rfind("{", start, position)
+    if open_index == -1:
+        return ""
+    body, end = extract_balanced(content, open_index, "{", "}")
+    if body is None or position > end:
+        return ""
+    return body
+
+
+def link_is_worth_it(route):
+    """Descarta fragmentos de string ('/ping', '/x') do inventário de links."""
+    path = (route or "").split("?", 1)[0]
+    segments = [segment for segment in path.split("/") if segment]
+    if not segments:
+        return False
+    if len(segments) >= 2:
+        return True
+    if "?" in route or re.search(r":(?:[A-Za-z0-9_]+)", path):
+        return True
+    return is_interesting_route(path)
+
+
+def literal_is_endpoint(route):
+    """Decide se uma rota encontrada como string isolada merece virar endpoint.
+
+    Evita fragmentos de concatenação ('/orders', '/ping') e bases soltas ('/api/v1').
+    """
+    path = (route or "").split("?", 1)[0]
+    segments = [segment for segment in path.split("/") if segment]
+    if not segments:
+        return False
+    if BARE_BASE_RE.match(path.rstrip("/")):
+        return False
+    if looks_like_api(route) and len(segments) >= 2:
+        return True
+    if re.search(r":(?:[A-Za-z0-9_]+)", path) and len(segments) >= 2:
+        return True
+    if is_interesting_route(path) and len(segments) >= 2:
+        return True
+    return False
+
+
+def is_interesting_route(path):
+    lowered = (path or "").lower().split("?", 1)[0]
+    return any(marker in lowered for marker in INTERESTING_ROUTE_MARKERS)
+
+
+def is_analyzable_path(path):
+    """Falso para mídia, binários e assets de código/estilo: não entram no inventário de links."""
+    suffix = Path((path or "").split("?", 1)[0]).suffix.lower()
+    if suffix in MEDIA_EXTENSIONS or suffix in BINARY_EXTENSIONS or suffix in SCRIPT_STYLE_EXTENSIONS:
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Avaliação de expressões JS
+# ---------------------------------------------------------------------------
+
 def template_value(template, constants, origin):
     def replace(match):
         expression = match.group(1).strip()
         resolved = evaluate_expression(expression, constants, origin, allow_placeholder=False)
         if resolved is not None:
             return resolved
-        name = re.sub(r"[^A-Za-z0-9_.-]+", "_", expression).strip("_") or "value"
-        return "{" + name + "}"
+        leaf = re.split(r"[.\s\[\]()]+", expression)[-1] if expression else ""
+        return ":" + param_name(leaf)
     return re.sub(r"\$\{(.*?)\}", replace, template, flags=re.DOTALL)
 
 
@@ -404,14 +936,19 @@ def evaluate_expression(expression, constants, origin, allow_placeholder=True):
     expression = strip_wrapping_parentheses(clean_whitespace(expression))
     if not expression:
         return None
+    plus_parts = split_top_level(expression, "+")
+    if len(plus_parts) > 1:
+        values = [evaluate_expression(part, constants, origin, True) for part in plus_parts]
+        return "".join(values) if all(value is not None for value in values) else None
     fallback_parts = split_top_level(expression, "||")
     if len(fallback_parts) > 1:
         for part in fallback_parts:
             resolved = evaluate_expression(part, constants, origin, allow_placeholder=False)
-            if resolved and not resolved.startswith("{"):
+            if resolved and not resolved.startswith(":"):
                 return resolved
         return evaluate_expression(fallback_parts[-1], constants, origin, allow_placeholder)
     if len(expression) >= 2 and expression[0] in ('"', "'", BACKTICK) and expression[-1] == expression[0]:
+        # A concatenação já foi tratada acima; sobrou uma string única.
         body = decode_js_string(expression[1:-1])
         return template_value(body, constants, origin) if expression[0] == BACKTICK else body
     if re.match(r"^new\s+URL\s*\(", expression):
@@ -437,21 +974,17 @@ def evaluate_expression(expression, constants, origin, allow_placeholder=True):
         values = [evaluate_expression(part, constants, origin) for part in split_top_level(join_match.group(1))]
         if all(value is not None for value in values):
             return join_match.group(3).join(values)
-    plus_parts = split_top_level(expression, "+")
-    if len(plus_parts) > 1:
-        values = [evaluate_expression(part, constants, origin, True) for part in plus_parts]
-        return "".join(values) if all(value is not None for value in values) else None
     if expression in {"window.location.origin", "location.origin", "document.location.origin"}:
         return origin
     if expression in constants:
         return constants[expression]
     if re.fullmatch(r"[A-Za-z_$][\w$]*", expression):
-        return "{" + expression + "}" if allow_placeholder else None
+        return ":" + param_name(expression) if allow_placeholder else None
     if re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+", expression):
         if any(marker in expression for marker in ("process.env", "import.meta.env", "window.__ENV")):
             return None
         leaf = expression.rsplit(".", 1)[-1]
-        return "{" + leaf + "}" if allow_placeholder else None
+        return ":" + param_name(leaf) if allow_placeholder else None
     return None
 
 
@@ -518,50 +1051,18 @@ def extract_object_body(expression):
     return tuple(dict.fromkeys(fields[:15]))
 
 
-def looks_like_api(candidate, contextual=False):
-    value = candidate.strip()
-    if not value or len(value) > 2048:
-        return False
-    lowered = value.lower()
-    if lowered.startswith(("data:", "javascript:", "mailto:", "tel:", "#")):
-        return False
-    probe = value if "://" in value else "http://placeholder" + (value if value.startswith("/") else "/" + value)
-    parsed = urlparse(probe)
-    extension = Path(parsed.path).suffix.lower()
-    if extension in STATIC_EXTENSIONS and extension != ".json":
-        return False
-    if contextual:
-        return bool(re.match(r"^(?:https?|wss?)://", value, re.I)) or bool(
-            re.match(r"^(?:\.{0,2}/)?[A-Za-z0-9_{}:@.-]+(?:/[A-Za-z0-9_{}:@?&=+%.,~-]*)*$", value)
-        )
-    return (
-        bool(re.match(r"^(?:https?|wss?)://", value, re.I))
-        and any(prefix in parsed.path.lower() for prefix in API_PREFIXES)
-    ) or any(
-        lowered.startswith(prefix) or prefix in parsed.path.lower()
-        for prefix in API_PREFIXES
-    )
+def extract_header_hints(text):
+    hints = []
+    lowered = (text or "").lower()
+    for name in ("authorization", "x-api-key", "x-csrf-token", "x-xsrf-token", "x-auth-token", "apikey", "x-tenant-id"):
+        if name in lowered:
+            hints.append(name)
+    return tuple(dict.fromkeys(hints))
 
 
-def resolve_endpoint(candidate, document_url, api_base=None):
-    candidate = clean_whitespace(decode_js_string(candidate)).strip("\"' " + BACKTICK)
-    candidate = candidate.replace("$" + "{", "{")
-    candidate = re.sub(r"\{([^{}]+)\}", lambda m: "{" + (re.sub(r"\W+", "_", m.group(1)).strip("_") or "value") + "}", candidate)
-    if not candidate:
-        return None
-    combined = api_base.rstrip("/") + "/" + candidate.lstrip("/") if api_base and not re.match(r"^(?:https?|wss?)://", candidate, re.I) else candidate
-    if combined.startswith("//"):
-        scheme = urlparse(document_url or "https://placeholder").scheme or "https"
-        combined = scheme + ":" + combined
-    elif not re.match(r"^(?:https?|wss?)://", combined, re.I):
-        if not document_url:
-            return combined
-        combined = urljoin(document_url, combined)
-    parsed = urlparse(combined)
-    if parsed.scheme.lower() not in {"http", "https", "ws", "wss"}:
-        return None
-    return urlunparse((parsed.scheme.lower(), parsed.netloc, parsed.path or "/", "", parsed.query, ""))
-
+# ---------------------------------------------------------------------------
+# Extrator JavaScript
+# ---------------------------------------------------------------------------
 
 class JavaScriptExtractor:
     CALL_PATTERN = re.compile(
@@ -581,21 +1082,43 @@ class JavaScriptExtractor:
     XHR_PATTERN = re.compile(r"\.open\s*\(", re.I)
     AJAX_PATTERN = re.compile(r"(?:\$\.ajax|jQuery\.ajax)\s*\(", re.I)
     STREAM_PATTERN = re.compile(r"new\s+(?P<kind>WebSocket|EventSource)\s*\(", re.I)
-    def extract(self, content, source_url, document_url=None):
+    NAVIGATION_PATTERN = re.compile(
+        r"""(?ix)(?:location\.(?:href|assign|replace)\s*[=(]|window\.open\s*\(|router\.(?:push|replace)\s*\(|
+            \bnavigate\s*\(|\bredirect\s*\(|\bhistory\.pushState\s*\()\s*[\"'`](?P<url>[^\"'`\s]{1,512})""",
+    )
+    ABSOLUTE_URL_PATTERN = re.compile(r"(?:https?|wss?)://[^\s\"'<>`\\]{1,512}", re.I)
+
+    def __init__(self, scope_domain=""):
+        self.scope_domain = (scope_domain or "").lower().rstrip(".")
+
+    # -- API pública -------------------------------------------------------
+    def extract(self, content, source_url, document_url=None, assume_origin=False):
         document_url = document_url or source_url
         origin = self._origin(document_url)
-        constants = extract_constants(content, origin)
+        constants = extract_constants(content, origin) if re.search(r"\b(?:const|let|var)\s+[A-Za-z_$]", content) else {}
         clients, bases = self._extract_clients(content, constants, origin)
-        endpoints = []
-        endpoints.extend(self._extract_calls(content, source_url, document_url, constants, clients, bases))
-        endpoints.extend(self._extract_routers(content, source_url, document_url, constants))
-        endpoints.extend(self._extract_xhr(content, source_url, document_url, constants))
-        endpoints.extend(self._extract_ajax(content, source_url, document_url, constants))
-        endpoints.extend(self._extract_streams(content, source_url, document_url, constants))
-        endpoints.extend(self._extract_configured_routes(content, source_url, document_url, constants, bases))
-        endpoints.extend(self._extract_route_literals(content, source_url, document_url, constants, bases))
+        endpoints, links = [], []
+
+        endpoints.extend(self._extract_calls(content, source_url, document_url, constants, clients, bases, assume_origin))
+        if "router." in content or "app." in content or "server." in content:
+            endpoints.extend(self._extract_routers(content, source_url, document_url, constants, assume_origin))
+        if ".open" in content:
+            endpoints.extend(self._extract_xhr(content, source_url, document_url, constants, assume_origin))
+        if "$.ajax" in content or "jQuery.ajax" in content:
+            endpoints.extend(self._extract_ajax(content, source_url, document_url, constants, assume_origin))
+        if "WebSocket" in content or "EventSource" in content:
+            endpoints.extend(self._extract_streams(content, source_url, document_url, constants, assume_origin))
+        if re.search(r"\b(?:url|uri|endpoint|apiEndpoint|apiUrl|baseURL|baseUrl)\s*[=:]", content, re.I):
+            endpoints.extend(self._extract_configured_routes(content, source_url, document_url, constants, bases, assume_origin))
+        self._extract_string_routes(content, source_url, document_url, constants, bases, assume_origin, endpoints, links)
+        self._extract_navigation(content, source_url, document_url, constants, assume_origin, endpoints, links)
+        self._extract_absolute_urls(content, source_url, document_url, links)
         findings = self._extract_findings(content, source_url, document_url)
-        return self._dedup_endpoints(endpoints), self._dedup_findings(findings)
+        return (
+            self._dedup_endpoints(endpoints),
+            self._dedup_findings(findings),
+            self._dedup_links(links),
+        )
 
     @staticmethod
     def _origin(url):
@@ -606,11 +1129,13 @@ class JavaScriptExtractor:
 
     def _extract_clients(self, content, constants, origin):
         clients, bases = {}, []
-        for match in re.finditer(r"\bbaseURL\s*[:=]\s*", content, re.I):
-            expression, _ = read_expression(content, match.end())
-            value = evaluate_expression(expression, constants, origin, False)
-            if value and looks_like_api(value, True):
-                bases.append(value)
+        if "baseURL" in content or "baseUrl" in content or "base_url" in content:
+            for match in re.finditer(r"\b(?:baseURL|baseUrl|base_url)\s*[:=]\s*", content, re.I):
+                expression, _ = read_expression(content, match.end())
+                value = evaluate_expression(expression, constants, origin, False)
+                cleaned = clean_route(value) if value else None
+                if cleaned:
+                    bases.append(cleaned)
 
         create_re = re.compile(
             r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*axios\.create\s*\(",
@@ -625,15 +1150,16 @@ class JavaScriptExtractor:
                 object_body, _ = extract_balanced(object_body, 0, "{", "}")
             expression = object_property(object_body or "", {"baseURL", "baseUrl", "base"})
             value = evaluate_expression(expression or "", constants, origin, False)
-            if value:
-                clients[match.group(1)] = value
-                bases.append(value)
+            cleaned = clean_route(value) if value else None
+            if cleaned:
+                clients[match.group(1)] = cleaned
+                bases.append(cleaned)
         return clients, list(dict.fromkeys(bases))
 
     @staticmethod
     def _semantic_placeholders(candidate, content, call_position):
         """Recupera nomes de aliases minificados no escopo próximo da chamada."""
-        placeholders = set(re.findall(r"\{([A-Za-z_$][\w$]*)\}", candidate))
+        placeholders = set(re.findall(r":([A-Za-z_$][\w$]*)", candidate))
         if not placeholders:
             return candidate
         nearby = content[max(0, call_position - 3000):call_position]
@@ -655,10 +1181,47 @@ class JavaScriptExtractor:
                 if property_name:
                     break
             if property_name:
-                candidate = candidate.replace("{" + variable_name + "}", "{" + property_name + "}")
+                candidate = candidate.replace(":" + variable_name, ":" + param_name(property_name))
         return candidate
 
-    def _extract_calls(self, content, source, document_url, constants, clients, bases):
+    def _make_endpoint(
+        self, method, candidate, source, document_url, kind, confidence,
+        declared_base=None, assume_origin=False, body_fields=(), auth_hint=False,
+        headers_hint=(), references=(),
+    ):
+        resolved = resolve_candidate(candidate, document_url, declared_base, assume_origin)
+        if not resolved:
+            return None
+        route = resolved["route"]
+        if (
+            not looks_like_api(route, contextual=False)
+            and not is_interesting_route(route)
+            and kind not in REAL_REQUEST_KINDS
+        ):
+            return None
+        dynamic = bool(re.search(r":(?:[A-Za-z0-9_]+)", route.split("?", 1)[0]))
+        return Endpoint(
+            method=method,
+            url=resolved["url"],
+            raw=candidate,
+            kind=kind,
+            confidence=confidence,
+            source=source,
+            body_fields=body_fields,
+            auth_hint=auth_hint,
+            dynamic=dynamic,
+            route=route,
+            host=resolved["host"],
+            scheme=resolved["scheme"],
+            host_source=resolved["host_source"],
+            headers_hint=headers_hint,
+            references=references or (source,),
+        )
+
+    def _pick_base(self, bases):
+        return bases[0] if len(bases) == 1 else None
+
+    def _extract_calls(self, content, source, document_url, constants, clients, bases, assume_origin):
         endpoints = []
         origin = self._origin(document_url)
         for match in self.CALL_PATTERN.finditer(content):
@@ -674,7 +1237,8 @@ class JavaScriptExtractor:
             method, route_expression, options = "GET", arguments[0], ""
             api_base, body_fields = None, ()
             call_confidence = "high"
-            auth_hint = any(word in body.lower() for word in ("authorization", "x-api-key", "apikey"))
+            headers_hint = extract_header_hints(body)
+            auth_hint = bool(headers_hint)
 
             if "." in callee:
                 client_name, method_name = callee.rsplit(".", 1)
@@ -717,37 +1281,44 @@ class JavaScriptExtractor:
                     body_fields = extract_object_body(payload)
 
             candidate = evaluate_expression(route_expression, constants, origin)
-            if not candidate or not looks_like_api(candidate, True):
+            if not candidate:
                 continue
             candidate = self._semantic_placeholders(candidate, content, match.start())
-            if api_base:
-                api_base = resolve_endpoint(api_base, document_url) or api_base
-            url = resolve_endpoint(candidate, document_url, api_base)
-            if url:
-                endpoints.append(
-                    Endpoint(
-                        method, url, candidate, "request-call", call_confidence, source,
-                        body_fields, auth_hint, "{" in candidate,
-                    )
-                )
+            if not looks_like_api(candidate, contextual=True) and not is_interesting_route(candidate):
+                continue
+            endpoint = self._make_endpoint(
+                method, candidate, source, document_url, "request-call", call_confidence,
+                declared_base=api_base or self._pick_base(bases),
+                assume_origin=assume_origin,
+                body_fields=body_fields,
+                auth_hint=auth_hint,
+                headers_hint=headers_hint,
+                references=(source_reference(source, content, match.start()),),
+            )
+            if endpoint:
+                endpoints.append(endpoint)
         return endpoints
 
-    def _extract_routers(self, content, source, document_url, constants):
+    def _extract_routers(self, content, source, document_url, constants, assume_origin):
         endpoints, origin = [], self._origin(document_url)
         for match in self.ROUTER_PATTERN.finditer(content):
             body, _ = extract_balanced(content, content.find("(", match.start()))
             arguments = split_top_level(body or "")
             candidate = evaluate_expression(arguments[0], constants, origin) if arguments else None
-            if not candidate or not looks_like_api(candidate, True):
+            if not candidate:
                 continue
             method = match.group("method").upper()
             method = "GET" if method == "ALL" else method
-            url = resolve_endpoint(candidate, document_url)
-            if url:
-                endpoints.append(Endpoint(method, url, candidate, "server-route", "high", source, dynamic="{" in candidate))
+            endpoint = self._make_endpoint(
+                method, candidate, source, document_url, "server-route", "high",
+                assume_origin=assume_origin,
+                references=(source_reference(source, content, match.start()),),
+            )
+            if endpoint:
+                endpoints.append(endpoint)
         return endpoints
 
-    def _extract_xhr(self, content, source, document_url, constants):
+    def _extract_xhr(self, content, source, document_url, constants, assume_origin):
         endpoints, origin = [], self._origin(document_url)
         for match in self.XHR_PATTERN.finditer(content):
             body, _ = extract_balanced(content, content.find("(", match.start()))
@@ -758,14 +1329,18 @@ class JavaScriptExtractor:
             if method not in HTTP_METHODS:
                 method = "GET"
             candidate = evaluate_expression(arguments[1], constants, origin)
-            if not candidate or not looks_like_api(candidate, True):
+            if not candidate:
                 continue
-            url = resolve_endpoint(candidate, document_url)
-            if url:
-                endpoints.append(Endpoint(method, url, candidate, "xml-http-request", "high", source, dynamic="{" in candidate))
+            endpoint = self._make_endpoint(
+                method, candidate, source, document_url, "xml-http-request", "high",
+                assume_origin=assume_origin,
+                references=(source_reference(source, content, match.start()),),
+            )
+            if endpoint:
+                endpoints.append(endpoint)
         return endpoints
 
-    def _extract_ajax(self, content, source, document_url, constants):
+    def _extract_ajax(self, content, source, document_url, constants, assume_origin):
         endpoints, origin = [], self._origin(document_url)
         for match in self.AJAX_PATTERN.finditer(content):
             body, _ = extract_balanced(content, content.find("(", match.start()))
@@ -776,89 +1351,140 @@ class JavaScriptExtractor:
                 object_body, _ = extract_balanced(object_body, 0, "{", "}")
             route_expression = object_property(object_body or "", {"url", "endpoint"})
             candidate = evaluate_expression(route_expression or "", constants, origin)
-            if not candidate or not looks_like_api(candidate, True):
+            if not candidate:
                 continue
             method_expression = object_property(object_body or "", {"method", "type"})
             method = (evaluate_expression(method_expression or "", constants, origin, False) or "GET").upper()
             if method not in HTTP_METHODS:
                 method = "GET"
             payload = object_property(object_body or "", {"data", "body"}) or ""
-            url = resolve_endpoint(candidate, document_url)
-            if url:
-                endpoints.append(
-                    Endpoint(
-                        method, url, candidate, "jquery-ajax", "high", source,
-                        extract_object_body(payload),
-                        "authorization" in (object_body or "").lower(),
-                        "{" in candidate,
-                    )
-                )
+            endpoint = self._make_endpoint(
+                method, candidate, source, document_url, "jquery-ajax", "high",
+                assume_origin=assume_origin,
+                body_fields=extract_object_body(payload),
+                auth_hint="authorization" in (object_body or "").lower(),
+                headers_hint=extract_header_hints(object_body or ""),
+                references=(source_reference(source, content, match.start()),),
+            )
+            if endpoint:
+                endpoints.append(endpoint)
         return endpoints
 
-    def _extract_streams(self, content, source, document_url, constants):
+    def _extract_streams(self, content, source, document_url, constants, assume_origin):
         endpoints, origin = [], self._origin(document_url)
         for match in self.STREAM_PATTERN.finditer(content):
             body, _ = extract_balanced(content, content.find("(", match.start()))
             arguments = split_top_level(body or "")
             candidate = evaluate_expression(arguments[0], constants, origin) if arguments else None
-            if not candidate or not looks_like_api(candidate, True):
+            if not candidate:
                 continue
-            url = resolve_endpoint(candidate, document_url)
-            if url:
-                method = "WS" if match.group("kind").lower() == "websocket" else "GET"
-                endpoints.append(
-                    Endpoint(method, url, candidate, match.group("kind").lower(), "high", source, dynamic="{" in candidate)
-                )
+            endpoint = self._make_endpoint(
+                "WS" if match.group("kind").lower() == "websocket" else "GET",
+                candidate, source, document_url, match.group("kind").lower(), "high",
+                assume_origin=assume_origin,
+                references=(source_reference(source, content, match.start()),),
+            )
+            if endpoint:
+                endpoints.append(endpoint)
         return endpoints
 
-    def _extract_configured_routes(self, content, source, document_url, constants, bases):
+    def _extract_configured_routes(self, content, source, document_url, constants, bases, assume_origin):
         endpoints, origin = [], self._origin(document_url)
         for match in re.finditer(r"\b(?:url|uri|endpoint|apiEndpoint|apiUrl)\s*:\s*", content, re.I):
             expression, _ = read_expression(content, match.end())
             candidate = evaluate_expression(expression, constants, origin)
-            if not candidate or not looks_like_api(candidate, True):
+            if not candidate:
                 continue
-            nearby = content[match.start():match.end() + 280]
+            nearby = enclosing_object(content, match.start()) or content[match.start():match.end() + 200]
             method_match = re.search(
-                r"\b(?:method|type)\s*:\s*[\"'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[\"']",
+                r"\b(?:method|type)\s*[=:]\s*[\"'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[\"']",
                 nearby,
                 re.I,
             )
             method = method_match.group(1).upper() if method_match else "GET"
-            api_base = resolve_endpoint(bases[0], document_url) if len(bases) == 1 else None
-            url = resolve_endpoint(candidate, document_url, api_base)
-            if url:
-                endpoints.append(Endpoint(method, url, candidate, "endpoint-config", "medium", source, dynamic="{" in candidate))
+            endpoint = self._make_endpoint(
+                method, candidate, source, document_url, "endpoint-config", "medium",
+                declared_base=self._pick_base(bases),
+                assume_origin=assume_origin,
+                headers_hint=extract_header_hints(nearby),
+                references=(source_reference(source, content, match.start()),),
+            )
+            if endpoint:
+                endpoints.append(endpoint)
         return endpoints
 
-    def _extract_route_literals(self, content, source, document_url, constants, bases):
-        endpoints = []
-        for quote, raw_body in iter_js_strings(content):
+    def _extract_string_routes(self, content, source, document_url, constants, bases, assume_origin, endpoints, links):
+        """Passada única sobre strings JS: alimenta endpoints (API) e links (tudo)."""
+        base = self._pick_base(bases)
+        base_paths = set()
+        for declared in bases:
+            cleaned = clean_route(declared)
+            if cleaned:
+                base_paths.add(split_absolute(cleaned)[2].rstrip("/") or "/")
+        for quote, raw_body, position in iter_js_strings(content):
+            if "/" not in raw_body:
+                continue
             body = decode_js_string(raw_body)
             candidate = template_value(body, constants, "") if quote == BACKTICK else body
-            if not looks_like_api(candidate, False):
+            route_value = clean_route(candidate)
+            if not route_value:
                 continue
-            url = resolve_endpoint(candidate, document_url)
-            if url:
-                resolved_bases = {
-                    resolve_endpoint(base, document_url).rstrip("/")
-                    for base in bases
-                    if resolve_endpoint(base, document_url)
-                }
-                if url.rstrip("/") in resolved_bases:
+            scheme, host, path_part = split_absolute(route_value)
+            path_only = path_part.split("?", 1)[0]
+            if not scheme and not host:
+                if path_only.rstrip("/") in base_paths:
                     continue
-                endpoints.append(Endpoint("GET", url, candidate, "route-literal", "low", source, dynamic="{" in candidate))
-        return endpoints
+                if not literal_is_endpoint(path_part):
+                    if is_analyzable_path(path_part) and link_is_worth_it(path_part):
+                        links.append(LinkItem(route_value, "literal-route", source))
+                    continue
+                endpoint = self._make_endpoint(
+                    "GET", candidate, source, document_url, "route-literal",
+                    "medium" if looks_like_api(path_part) else "low",
+                    declared_base=base if not path_part.startswith("/") else None,
+                    assume_origin=assume_origin,
+                    references=(source_reference(source, content, position),),
+                )
+                if endpoint:
+                    endpoint.dynamic = bool(re.search(r":(?:[A-Za-z0-9_]+)", endpoint.route.split("?", 1)[0]))
+                    endpoints.append(endpoint)
+            if is_analyzable_path(path_part) and (host or link_is_worth_it(path_part)):
+                links.append(LinkItem(route_value, "literal-route" if not host else "url-reference", source))
+
+    def _extract_navigation(self, content, source, document_url, constants, assume_origin, endpoints, links):
+        origin = self._origin(document_url)
+        for match in self.NAVIGATION_PATTERN.finditer(content):
+            candidate = match.group("url")
+            resolved = resolve_candidate(candidate, document_url, None, assume_origin)
+            if not resolved:
+                continue
+            links.append(LinkItem(resolved["url"] if resolved["host"] else resolved["route"], "navigation", source))
+            if looks_like_api(resolved["route"]):
+                endpoint = self._make_endpoint(
+                    "GET", candidate, source, document_url, "navigation", "low",
+                    assume_origin=assume_origin,
+                    references=(source_reference(source, content, match.start()),),
+                )
+                if endpoint:
+                    endpoints.append(endpoint)
+
+    def _extract_absolute_urls(self, content, source, document_url, links):
+        if "://" not in content:
+            return
+        for match in self.ABSOLUTE_URL_PATTERN.finditer(content):
+            value = clean_route(match.group(0))
+            if value:
+                links.append(LinkItem(value, "url-reference", source))
 
     def _extract_findings(self, content, source, document_url):
         findings = []
-        for category, regex, severity, description, secret in FINDING_PATTERNS:
+        for category, regex, severity, description, secret, noise in FINDING_PATTERNS:
             for match in regex.finditer(content):
                 value = match.groupdict().get("value") or match.group(0)
                 value = clean_whitespace(decode_js_string(value)).rstrip(".,;)")
                 if not value or (secret and is_placeholder(value)):
                     continue
-                if category in {"Generic Credential", "Bearer Token"} and not is_likely_secret(value):
+                if category in {"Generic Credential", "Bearer Token", "Basic Auth em URL"} and not is_likely_secret(value):
                     continue
                 current_category, current_description = category, description
                 if category == "Email" and any(domain in value.lower() for domain in ("example.com", "test.com", "domain.com")):
@@ -871,23 +1497,43 @@ class JavaScriptExtractor:
                     scope = "privado/reservado" if not address.is_global else "público"
                     current_category = f"IPv4 {scope.title()}"
                     current_description = f"Endereço IPv4 {scope} encontrado no conteúdo."
-                findings.append(Finding(current_category, value[:2048], severity, current_description, secret, {source}))
+                findings.append(
+                    Finding(
+                        current_category, value[:2048], severity, current_description, secret,
+                        {source}, noise or is_noise_finding(category),
+                        (source_reference(source, content, match.start()),),
+                    )
+                )
 
-        source_host = urlparse(document_url or source).hostname or ""
-        parts = source_host.split(".")
-        base = ".".join(parts[-2:]) if len(parts) >= 2 else source_host
-        if base:
+        scope_base = self.scope_domain
+        if not scope_base:
+            source_host = urlparse(document_url or source).hostname or ""
+            parts = source_host.split(".")
+            scope_base = ".".join(parts[-2:]) if len(parts) >= 2 else source_host
+        if scope_base:
             domain_re = re.compile(r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\b")
+            source_host = (urlparse(document_url or source).hostname or "").lower()
             for match in domain_re.finditer(content):
                 domain = match.group(0).lower()
-                if domain.endswith("." + base) and domain != source_host:
-                    findings.append(Finding("Subdomínio relacionado", domain, "info", "Hostname relacionado ao escopo encontrado.", False, {source}))
+                if domain.endswith("." + scope_base) and domain != source_host:
+                    findings.append(
+                        Finding(
+                            "Subdomínio relacionado", domain, "info",
+                            "Hostname relacionado ao escopo encontrado.", False,
+                            {source}, True, (source_reference(source, content, match.start()),),
+                        )
+                    )
         return findings
 
     @staticmethod
     def _dedup_endpoints(endpoints):
         strong_urls = {
             endpoint.url for endpoint in endpoints if endpoint.confidence != "low"
+        }
+        strong_paths = {
+            endpoint.route.split("?", 1)[0]
+            for endpoint in endpoints
+            if endpoint.confidence == "high"
         }
         unique = {}
         for endpoint in endpoints:
@@ -898,6 +1544,10 @@ class JavaScriptExtractor:
                 for strong in strong_urls
             ):
                 continue
+            if endpoint.kind == "route-literal" and endpoint.confidence != "high":
+                path = endpoint.route.split("?", 1)[0]
+                if any(strong.endswith(path) and strong != path for strong in strong_paths):
+                    continue
             key = (endpoint.method, endpoint.url)
             existing = unique.get(key)
             if existing is None:
@@ -909,6 +1559,8 @@ class JavaScriptExtractor:
             existing.body_fields = tuple(dict.fromkeys(existing.body_fields + endpoint.body_fields))
             existing.auth_hint = existing.auth_hint or endpoint.auth_hint
             existing.dynamic = existing.dynamic or endpoint.dynamic
+            existing.headers_hint = tuple(dict.fromkeys(existing.headers_hint + endpoint.headers_hint))
+            existing.references = tuple(dict.fromkeys(existing.references + endpoint.references))
         return list(unique.values())
 
     @staticmethod
@@ -918,10 +1570,265 @@ class JavaScriptExtractor:
             key = (finding.category, finding.value)
             if key in unique:
                 unique[key].sources.update(finding.sources)
+                unique[key].references = tuple(dict.fromkeys(unique[key].references + finding.references))
             else:
                 unique[key] = finding
         return list(unique.values())
 
+    @staticmethod
+    def _dedup_links(links):
+        unique = {}
+        for link in links:
+            existing = unique.get(link.value)
+            if existing is None:
+                unique[link.value] = link
+                continue
+            existing.sources.update(link.sources)
+            if existing.kind != link.kind:
+                existing.kind = f"{existing.kind}|{link.kind}"
+        return list(unique.values())
+
+
+# ---------------------------------------------------------------------------
+# Extração estática de links/rotas em HTML, JSON, XML, CSS e texto
+# ---------------------------------------------------------------------------
+
+HTML_URL_ATTRIBUTES = (
+    ("a", "href"), ("area", "href"), ("link", "href"), ("script", "src"),
+    ("iframe", "src"), ("frame", "src"), ("embed", "src"), ("object", "data"),
+    ("form", "action"), ("input", "formaction"), ("button", "formaction"),
+    ("img", "src"), ("source", "src"), ("track", "src"), ("video", "src"),
+    ("audio", "src"), ("use", "href"), ("image", "href"),
+)
+HREF_ATTR_RE = re.compile(
+    r"""\b(?:href|src|action|formaction|data-url|data-href|data-endpoint|data-api|data-link|data-src|ng-href|poster)\s*=\s*["']([^"']{1,2048})["']""",
+    re.I,
+)
+META_REFRESH_RE = re.compile(r"""http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["']([^"']+)["']""", re.I)
+CSS_URL_RE = re.compile(r"""url\(\s*["']?([^"')]{1,1024})["']?\s*\)""", re.I)
+XML_LOC_RE = re.compile(r"<(?:loc|uri|url|href|guid)\b[^>]*>\s*([^<\s]{1,2048})\s*<", re.I)
+ROBOTS_RE = re.compile(r"^\s*(?:Allow|Disallow|Sitemap|Host)\s*:\s*(.*?)\s*$", re.I | re.M)
+WINDOW_LOCATION_RE = re.compile(r"""(?:location|window\.location)\s*(?:=|\.href\s*=|\.assign\s*\(|\.replace\s*\()\s*["']([^"']{1,512})""", re.I)
+QUOTED_PATH_RE = re.compile(r"""["'](/(?![/\\])[^"'\s<>\\]{1,300})["']""")
+
+
+def extract_json_urls(value, collector, key_name="", depth=0):
+    """Percorre JSON arbitrário coletando valores de chaves de URL/rota."""
+    if depth > 12:
+        return
+    if isinstance(value, dict):
+        for key, child in value.items():
+            lowered = str(key).lower()
+            if isinstance(child, str) and lowered in URL_KEY_NAMES and 1 < len(child) <= 2048:
+                collector(child, lowered)
+            else:
+                extract_json_urls(child, collector, lowered, depth + 1)
+    elif isinstance(value, list):
+        for child in value:
+            extract_json_urls(child, collector, key_name, depth + 1)
+
+
+def extract_links(content, source, document_url, kind="text"):
+    """Retorna (links, endpoints_extra) encontrados estaticamente no documento."""
+    links, endpoints = [], []
+    if not content:
+        return links, endpoints
+
+    def add_link(value, link_kind):
+        resolved = resolve_candidate(value, document_url or source, None, False)
+        if not resolved:
+            return
+        value_out = resolved["url"] if resolved["host"] else resolved["route"]
+        if not is_analyzable_path(resolved["route"]):
+            return
+        links.append(LinkItem(value_out, link_kind, source))
+
+    def add_discovered_route(value, route_kind, forced_method=None):
+        """Rotas descobertas em robots/sitemap/OpenAPI só viram endpoint se forem de API."""
+        resolved = resolve_candidate(value, document_url or source, None, False)
+        if not resolved or not looks_like_api(resolved["route"]):
+            return
+        endpoints.append(
+            Endpoint(
+                forced_method or "GET", resolved["url"], value, route_kind, "low", source,
+                route=resolved["route"], host=resolved["host"], scheme=resolved["scheme"],
+                host_source=resolved["host_source"], references=(source,),
+            )
+        )
+
+    def add_openapi_paths(data):
+        """Expande OpenAPI/Swagger: paths, basePath e servers."""
+        if not isinstance(data, dict) or not isinstance(data.get("paths"), dict):
+            return
+        base = ""
+        if isinstance(data.get("basePath"), str) and data["basePath"]:
+            base = data["basePath"]
+        servers = data.get("servers")
+        if isinstance(servers, list) and servers and isinstance(servers[0], dict):
+            base = str(servers[0].get("url") or base)
+        for route, operations in data["paths"].items():
+            if not isinstance(route, str) or not route.startswith("/"):
+                continue
+            methods = []
+            if isinstance(operations, dict):
+                methods = [
+                    name.upper() for name in operations
+                    if name.lower() in {"get", "post", "put", "patch", "delete", "head", "options"}
+                ]
+            target = join_route(clean_route(base) or "", route) if base else route
+            for method in methods or ["GET"]:
+                resolved = resolve_candidate(target, document_url or source, base or None, False)
+                if not resolved:
+                    continue
+                endpoints.append(
+                    Endpoint(
+                        method, resolved["url"], target, "openapi-path", "high", source,
+                        route=resolved["route"], host=resolved["host"], scheme=resolved["scheme"],
+                        host_source=resolved["host_source"], references=(source,),
+                    )
+                )
+
+    def add_form_endpoint(action, method):
+        resolved = resolve_candidate(action, document_url or source, None, False)
+        if not resolved:
+            return
+        endpoint = Endpoint(
+            method=method if method in HTTP_METHODS else "POST",
+            url=resolved["url"],
+            raw=action,
+            kind="html-form",
+            confidence="medium",
+            source=source,
+            route=resolved["route"],
+            host=resolved["host"],
+            scheme=resolved["scheme"],
+            host_source="html-relative" if resolved["host"] else resolved["host_source"],
+            references=(source,),
+        )
+        endpoints.append(endpoint)
+
+    if kind == "html":
+        forms = []
+        try:
+            soup = BeautifulSoup(content, "html.parser")
+            base_href = None
+            base_tag = soup.find("base", href=True)
+            if base_tag:
+                base_href = urljoin(document_url or source, base_tag["href"].strip())
+            resolution_base = base_href or document_url or source
+            for tag_name, attribute in HTML_URL_ATTRIBUTES:
+                for tag in soup.find_all(tag_name):
+                    raw_value = tag.get(attribute)
+                    if not raw_value or not isinstance(raw_value, str):
+                        continue
+                    value = html_lib.unescape(raw_value.strip())
+                    if not value or value.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
+                        continue
+                    target = value if re.match(r"^(?:https?:)?//", value, re.I) else urljoin(resolution_base, value)
+                    if tag_name == "form":
+                        method = str(tag.get("method") or "GET").upper()
+                        forms.append((target, method))
+                    if tag_name == "link" and "stylesheet" in {str(v).lower() for v in (tag.get("rel") or [])}:
+                        continue
+                    add_link(target, "html-anchor" if tag_name in {"a", "area"} else f"html-{tag_name}")
+            for match in META_REFRESH_RE.finditer(content):
+                value = match.group(1)
+                url_match = re.search(r"url\s*=\s*([^\s;]+)", value, re.I)
+                if url_match:
+                    add_link(urljoin(resolution_base, url_match.group(1).strip("'\"")), "meta-refresh")
+            # JSON embutido (Next/Nuxt/estado inicial, script type=application/json)
+            for script in soup.find_all("script"):
+                script_type = str(script.get("type") or "").lower()
+                payload = script.string
+                if not payload:
+                    continue
+                if "json" in script_type or payload.strip().startswith(("{", "[")):
+                    try:
+                        data = json.loads(payload.strip()[:2_000_000])
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                    extract_json_urls(data, lambda value, key: add_link(value, "embedded-json"))
+            for match in re.finditer(r"__NEXT_DATA__\s*=\s*(\{.*?\})\s*</script>", content, re.S):
+                try:
+                    data = json.loads(match.group(1))
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                extract_json_urls(data, lambda value, key: add_link(value, "next-data"))
+        except Exception:
+            for match in HREF_ATTR_RE.finditer(content):
+                add_link(urljoin(document_url or source, match.group(1)), "html-attribute")
+        for action, method in forms:
+            add_form_endpoint(action, method)
+    elif kind == "json":
+        try:
+            data = json.loads(content)
+        except (json.JSONDecodeError, ValueError):
+            data = None
+        if data is not None:
+            def collect_link(value, key):
+                add_link(value, "json")
+
+            extract_json_urls(data, collect_link)
+
+            add_openapi_paths(data)
+
+            def collect_endpoint(value, key):
+                resolved = resolve_candidate(value, document_url or source, None, False)
+                if not resolved or not looks_like_api(resolved["route"]):
+                    return
+                endpoints.append(
+                    Endpoint(
+                        "GET", resolved["url"], value, "json-config", "low", source,
+                        route=resolved["route"], host=resolved["host"], scheme=resolved["scheme"],
+                        host_source=resolved["host_source"], references=(source,),
+                    )
+                )
+            extract_json_urls(data, collect_endpoint)
+    elif kind == "xml":
+        for match in XML_LOC_RE.finditer(content):
+            value = html_lib.unescape(match.group(1))
+            add_link(value, "xml-loc")
+            add_discovered_route(value, "sitemap-route", forced_method="GET")
+    elif kind == "css":
+        for match in CSS_URL_RE.finditer(content):
+            add_link(match.group(1), "css-url")
+    elif kind == "robots":
+        for match in ROBOTS_RE.finditer(content):
+            value = match.group(1).strip()
+            if value and value != "/" and "*" not in value and "$" not in value:
+                add_link(value, "robots")
+                add_discovered_route(value, "robots-route")
+    elif kind == "sourcemap-sources":
+        try:
+            data = json.loads(content)
+        except (json.JSONDecodeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            for value in data.get("sources") or []:
+                if isinstance(value, str):
+                    add_link(value, "sourcemap-source")
+
+    # Passadas genéricas: URLs absolutas, protocol-relative, caminhos entre aspas
+    for match in re.finditer(r"(?:https?|wss?)://[^\s\"'<>`\\]{2,512}", content, re.I):
+        candidate = match.group(0).rstrip(".,;)")
+        if candidate.count("://") > 1:
+            continue
+        add_link(candidate, "url-reference")
+    for match in re.finditer(r"[\"'(]//([A-Za-z0-9.-]+\.[A-Za-z]{2,})[^\s\"'<>`\\)]{0,300}", content):
+        add_link("https://" + match.group(0)[1:].lstrip("('\""), "protocol-relative")
+    if kind not in {"html"}:
+        for match in QUOTED_PATH_RE.finditer(content):
+            add_link(match.group(1), "quoted-path")
+    if kind in {"html", "text"}:
+        for match in WINDOW_LOCATION_RE.finditer(content):
+            add_link(match.group(1), "js-navigation")
+
+    return links, endpoints
+
+
+# ---------------------------------------------------------------------------
+# Cliente HTTP
+# ---------------------------------------------------------------------------
 
 class HTTPClient:
     def __init__(self, timeout, retries, max_bytes, verify_tls, delay):
@@ -956,7 +1863,7 @@ class HTTPClient:
         return {
             "User-Agent": random.choice(USER_AGENTS),
             "Accept": "text/html,application/javascript,text/javascript,application/json,"
-                      "application/source-map,*/*;q=0.5",
+                      "application/xml,text/plain,text/css,application/source-map,*/*;q=0.5",
             "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.7",
             "DNT": "1",
         }
@@ -1020,6 +1927,10 @@ class HTTPClient:
             response.close()
 
 
+# ---------------------------------------------------------------------------
+# Scanner
+# ---------------------------------------------------------------------------
+
 class Scanner:
     def __init__(
         self,
@@ -1035,9 +1946,14 @@ class Scanner:
         include_subdomains=False,
         base_url=None,
         scan_timeout=180,
-        include_static_inputs=False,
+        include_media=False,
         follow_chunks=False,
         scope_domain=None,
+        follow_links=False,
+        max_links=DEFAULT_MAX_LINKS,
+        assume_origin=False,
+        include_noise=False,
+        skip_css=False,
     ):
         self.threads = threads
         self.depth = depth
@@ -1046,27 +1962,38 @@ class Scanner:
         self.include_subdomains = include_subdomains
         self.base_url = base_url
         self.scan_timeout = scan_timeout
-        self.include_static_inputs = include_static_inputs
+        self.include_media = include_media
         self.follow_chunks = follow_chunks
         self.verify_tls = verify_tls
         self.max_bytes = max_bytes
+        self.follow_links = follow_links
+        self.max_links = max_links
+        self.assume_origin = assume_origin
+        self.include_noise = include_noise
+        self.skip_css = skip_css
         self.client = HTTPClient(timeout, retries, max_bytes, verify_tls, delay)
-        self.extractor = JavaScriptExtractor()
-        self.lock = threading.Lock()
-        self.print_lock = threading.Lock()
         parsed_scope = urlparse(scope_domain if scope_domain and "://" in scope_domain else f"https://{scope_domain or ''}")
         scope_host = (parsed_scope.hostname or "").lower().rstrip(".")
         self.scope_domain = scope_host
+        self.extractor = JavaScriptExtractor(scope_host)
+        self.lock = threading.Lock()
+        self.print_lock = threading.Lock()
         self.allowed_hosts = {scope_host} if scope_host else set()
         self.visited = set()
         self.endpoints = {}
         self.findings = {}
+        self.links = {}
+        self.external_hosts = {}
         self.timings = []
         self.stats = Counter(
             loaded=0, processed=0, remote_ok=0, errors=0, local_ok=0,
             bytes=0, truncated=0, assets_discovered=0, source_maps=0,
             deadline_reached=0, skipped=0, input_skipped=0,
             invalid_input=0, out_of_scope=0, duplicate_content=0, scan_seconds=0,
+            media_skipped=0, binary_skipped=0, routes_cleaned=0, routes_without_host=0,
+            links_found=0, links_suppressed=0, noise_suppressed=0,
+            html_documents=0, json_documents=0, xml_documents=0, css_documents=0, js_documents=0,
+            text_documents=0, forms_found=0, external_hosts=0,
         )
         self.content_fingerprints = set()
 
@@ -1103,12 +2030,49 @@ class Scanner:
             return urlunparse((parsed.scheme, parsed.netloc, "/", "", "", ""))
         return url
 
+    def _input_skipped_reason(self, url):
+        suffix = Path((urlparse(url).path or "").split("?", 1)[0]).suffix.lower()
+        if not suffix:
+            return ""
+        if suffix in MEDIA_EXTENSIONS and not self.include_media:
+            return "mídia/visual"
+        if suffix in BINARY_EXTENSIONS and not self.include_media:
+            return "binário/compactado"
+        if suffix == ".css" and self.skip_css:
+            return "CSS (--skip-css)"
+        return ""
+
+    @staticmethod
+    def _is_target_list_file(path):
+        """Distingue uma lista de alvos de um documento textual de verdade."""
+        if path.suffix.lower() in TARGET_LIST_EXTENSIONS:
+            return True
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                lines = []
+                for line in handle:
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    lines.append(stripped)
+                    if len(lines) >= 60:
+                        break
+        except OSError:
+            return False
+        if len(lines) < 2:
+            return False
+        url_like = re.compile(
+            r"^(?:https?://)?(?:localhost|[A-Za-z0-9._\[\]-]+)(?::\d+)?(?:/\S*)?$"
+        )
+        matches = sum(1 for line in lines if url_like.match(line) and ("/" in line or "." in line or line.count(":") <= 2))
+        return matches >= max(2, int(round(len(lines) * 0.9)))
+
     def load_items(self, input_value, default_scheme="https"):
         source = Path(input_value).expanduser()
         items = []
         static_examples = []
 
-        if source.is_file() and source.suffix.lower() in {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".html", ".htm", ".map"}:
+        if source.is_file() and source.suffix.lower() in TEXT_EXTENSIONS and not self._is_target_list_file(source):
             items.append(ScanItem(str(source.resolve()), self.base_url, 0, True))
         elif source.is_file():
             base_dir = source.resolve().parent
@@ -1137,18 +2101,15 @@ class Scanner:
                     if not self._in_scope(url):
                         self.stats["out_of_scope"] += 1
                         continue
-                    suffix = Path(urlparse(url).path).suffix.lower()
-                    if suffix in STATIC_EXTENSIONS and not self.include_static_inputs:
+                    reason = self._input_skipped_reason(url)
+                    if reason:
                         if len(static_examples) < 3:
                             static_examples.append(f"linha {line_number}: {url}")
                         self.stats["input_skipped"] += 1
                         continue
                     items.append(ScanItem(url, self._document_context(url), 0, False))
         elif re.match(r"^https?://", input_value, re.I) or (
-            source.suffix.lower() not in {
-                ".txt", ".list", ".csv", ".js", ".mjs", ".cjs", ".jsx",
-                ".ts", ".tsx", ".html", ".htm", ".map",
-            }
+            source.suffix.lower() not in TEXT_EXTENSIONS
             and re.match(
                 r"^(?:localhost|[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::\d+)?(?:/|$)",
                 input_value,
@@ -1173,9 +2134,8 @@ class Scanner:
         if self.stats["input_skipped"]:
             examples = " | ".join(static_examples)
             self._log(
-                f"{Fore.YELLOW}[!] {self.stats['input_skipped']} entrada(s) de CSS/imagem/"
-                f"fonte/mídia ignorada(s). Exemplos: {examples}. "
-                f"Use --include-static-assets para incluí-las."
+                f"{Fore.YELLOW}[!] {self.stats['input_skipped']} entrada(s) de mídia/binário "
+                f"ignorada(s). Exemplos: {examples}. Use --include-media para incluí-las."
             )
         if self.stats["out_of_scope"]:
             self._log(
@@ -1211,13 +2171,17 @@ class Scanner:
             return True
 
     def _add_endpoint(self, endpoint):
-        if re.match(r"^(?:https?|wss?)://", endpoint.url, re.I) and not self._in_scope(endpoint.url):
-            return
+        if endpoint.host:
+            if not self._in_scope(f"{endpoint.scheme or 'https'}://{endpoint.host}/"):
+                self._add_link(LinkItem(endpoint.url, "out-of-scope-endpoint", endpoint.source))
+                return
         key = (endpoint.method, endpoint.url)
         with self.lock:
             existing = self.endpoints.get(key)
             if existing is None:
                 self.endpoints[key] = endpoint
+                if not endpoint.host:
+                    self.stats["routes_without_host"] += 1
                 return
             existing.sources.update(endpoint.sources)
             if CONFIDENCE_RANK[endpoint.confidence] > CONFIDENCE_RANK[existing.confidence]:
@@ -1227,23 +2191,62 @@ class Scanner:
             existing.body_fields = tuple(dict.fromkeys(existing.body_fields + endpoint.body_fields))
             existing.auth_hint = existing.auth_hint or endpoint.auth_hint
             existing.dynamic = existing.dynamic or endpoint.dynamic
+            existing.headers_hint = tuple(dict.fromkeys(existing.headers_hint + endpoint.headers_hint))
+            existing.references = tuple(dict.fromkeys(existing.references + endpoint.references))
+
+    def _add_link(self, link):
+        parsed = urlparse(link.value)
+        if parsed.scheme in {"http", "https", "ws", "wss"} and parsed.netloc:
+            if parsed.netloc.lower() in EXTRA_HOST_SKIP:
+                return
+            link.external = not self._in_scope(link.value)
+        with self.lock:
+            if len(self.links) >= self.max_links and link.value not in self.links:
+                self.stats["links_suppressed"] += 1
+                return
+            existing = self.links.get(link.value)
+            if existing is None:
+                self.links[link.value] = link
+                self.stats["links_found"] += 1
+                if link.external:
+                    host = urlparse(link.value).netloc.lower()
+                    if host:
+                        self.external_hosts[host] = self.external_hosts.get(host, 0) + 1
+                return
+            existing.sources.update(link.sources)
+            existing.external = existing.external or link.external
+            if link.kind not in existing.kind.split("|"):
+                existing.kind = f"{existing.kind}|{link.kind}"
 
     def _add_finding(self, finding):
+        if finding.noise and not self.include_noise:
+            with self.lock:
+                self.stats["noise_suppressed"] += 1
+            return
         if finding.category == "Subdomínio relacionado" and not self._in_scope("https://" + finding.value):
             return
         key = (finding.category, finding.value)
         with self.lock:
             if key in self.findings:
                 self.findings[key].sources.update(finding.sources)
+                self.findings[key].references = tuple(
+                    dict.fromkeys(self.findings[key].references + finding.references)
+                )
             else:
                 self.findings[key] = finding
 
+    # -- análise -----------------------------------------------------------
     def _analyze(self, text, source, context_url):
-        endpoints, findings = self.extractor.extract(text, source, context_url)
+        endpoints, findings, links = self.extractor.extract(
+            text, source, context_url, assume_origin=self.assume_origin
+        )
         for endpoint in endpoints:
             self._add_endpoint(endpoint)
         for finding in findings:
             self._add_finding(finding)
+        for link in links:
+            self._add_link(link)
+        return len(endpoints), len(findings), len(links)
 
     def _analyze_source_map(self, text, source, context_url):
         try:
@@ -1258,11 +2261,73 @@ class Scanner:
             return
         with self.lock:
             self.stats["source_maps"] += 1
+        links, _endpoints = extract_links(text, source, context_url, "sourcemap-sources")
+        for link in links:
+            self._add_link(link)
         for index, source_content in enumerate(contents):
             if not isinstance(source_content, str):
                 continue
             source_name = sources[index] if index < len(sources) else f"source-{index}"
             self._analyze(source_content, f"{source}#{source_name}", context_url)
+
+    def _analyze_document(self, text, source, context_url, kind):
+        self._analyze(text, source, context_url)
+        if kind != "javascript":
+            # O extrator JS já inventaria rotas/URLs de bundles; nos demais
+            # formatos (HTML/JSON/XML/CSS/robots/texto) varremos links aqui.
+            links, endpoints = extract_links(text, source, context_url, kind)
+            for link in links:
+                self._add_link(link)
+            for endpoint in endpoints:
+                if endpoint.kind == "html-form":
+                    self.stats["forms_found"] += 1
+                self._add_endpoint(endpoint)
+        if kind == "javascript":
+            with self.lock:
+                self.stats["js_documents"] += 1
+        elif kind == "html":
+            with self.lock:
+                self.stats["html_documents"] += 1
+        elif kind == "json":
+            with self.lock:
+                self.stats["json_documents"] += 1
+        elif kind == "xml":
+            with self.lock:
+                self.stats["xml_documents"] += 1
+        elif kind == "css":
+            with self.lock:
+                self.stats["css_documents"] += 1
+        else:
+            with self.lock:
+                self.stats["text_documents"] += 1
+
+    @staticmethod
+    def _detect_kind(source, requested_suffix, content_type, text):
+        lowered_ct = (content_type or "").lower()
+        probe = text[:8192]
+        if "source-map" in lowered_ct or requested_suffix in SOURCE_MAP_EXTENSIONS:
+            return "sourcemap"
+        if requested_suffix in JS_EXTENSIONS or "javascript" in lowered_ct or "ecmascript" in lowered_ct:
+            return "javascript"
+        if "html" in lowered_ct or re.search(r"<(?:!doctype|html|head|body)\b", probe, re.I):
+            return "html"
+        if requested_suffix in {".json", ".jsonld", ".webmanifest"} or "json" in lowered_ct:
+            return "json"
+        if requested_suffix in {".xml", ".xsl", ".xslt", ".rss", ".atom"} or "xml" in lowered_ct:
+            return "xml"
+        if re.match(r"^\s*<\?xml", probe, re.I):
+            return "xml"
+        if requested_suffix == ".css" or "text/css" in lowered_ct:
+            return "css"
+        if Path((urlparse(source).path or "").split("?", 1)[0]).name.lower() in {"robots.txt", "robots"}:
+            return "robots"
+        if probe.lstrip()[:1] in "{[" and re.search(r"^\s*[\{\[]", probe):
+            try:
+                json.loads(probe if len(text) <= 8192 else probe)
+                return "json"
+            except (json.JSONDecodeError, ValueError):
+                return "text"
+        return "text"
 
     def _discover_assets(self, text, source_url, context_url, content_type, depth):
         if depth >= self.depth:
@@ -1280,8 +2345,17 @@ class Scanner:
                 for tag in soup.find_all("link", href=True):
                     rel = {str(value).lower() for value in (tag.get("rel") or [])}
                     as_value = str(tag.get("as") or "").lower()
-                    if "modulepreload" in rel or ("preload" in rel and as_value == "script"):
+                    if "modulepreload" in rel or ("preload" in rel and as_value in {"script", "fetch"}):
                         candidates.add(urljoin(resolution_base, tag["href"]))
+                if self.follow_links:
+                    for tag in soup.find_all(["a", "area", "iframe", "frame"], href=True):
+                        href = tag.get("href")
+                        rel = {str(value).lower() for value in (tag.get("rel") or [])}
+                        if not href or "nofollow" in rel:
+                            continue
+                        candidates.add(urljoin(resolution_base, href.strip()))
+                    for tag in soup.find_all("iframe", src=True):
+                        candidates.add(urljoin(resolution_base, tag["src"].strip()))
             except Exception:
                 pass
 
@@ -1290,7 +2364,7 @@ class Scanner:
 
         if self.follow_chunks:
             for match in re.finditer(
-                r"""[\"']([^\"']+\.(?:js|mjs|cjs|map)(?:\?[^\"']*)?)[\"']""",
+                r"""[\"']([^\"']+\.(?:js|mjs|cjs|map|json)(?:\?[^\"']*)?)[\"']""",
                 text,
                 re.I,
             ):
@@ -1300,6 +2374,8 @@ class Scanner:
 
         discovered = []
         for candidate in sorted(candidates):
+            if len(candidate) > 2048 or has_unresolved_url_syntax(candidate):
+                continue
             parsed = urlparse(candidate)
             if parsed.scheme == "file":
                 local_path = Path(unquote(parsed.path))
@@ -1308,9 +2384,9 @@ class Scanner:
                 continue
             if parsed.scheme not in {"http", "https"} or not parsed.hostname:
                 continue
-            if has_unresolved_url_syntax(candidate):
-                continue
             if not self._in_scope(candidate):
+                continue
+            if not self.follow_links and Path(parsed.path).suffix.lower() in MEDIA_EXTENSIONS:
                 continue
             discovered.append(ScanItem(candidate, context_url, depth + 1, False))
 
@@ -1340,13 +2416,7 @@ class Scanner:
             download_seconds = time.monotonic() - download_started
             source = Path(item.locator).resolve().as_uri()
             context = item.context_url or self.base_url
-            lowered_path = item.locator.lower()
-            if lowered_path.endswith((".html", ".htm")):
-                content_type = "text/html"
-            elif lowered_path.endswith(".map"):
-                content_type = "application/source-map+json"
-            else:
-                content_type = "application/javascript"
+            content_type = ""
             status_label = "local"
             with self.lock:
                 self.stats["local_ok"] += 1
@@ -1378,13 +2448,25 @@ class Scanner:
             with self.lock:
                 self.stats["remote_ok"] += 1
 
+        requested_suffix = Path(
+            urlparse(item.locator).path if not item.local else item.locator
+        ).suffix.lower()
+
         looks_html = "html" in content_type or bool(re.search(r"<(?:!doctype|html|head|body)\b", text[:4096], re.I))
-        requested_suffix = Path(urlparse(item.locator).path if not item.local else item.locator).suffix.lower()
         if requested_suffix in {".js", ".mjs", ".cjs", ".map"} and looks_html:
             with self.lock:
                 self.stats["skipped"] += 1
             self._log(f"{Fore.YELLOW}[!] Asset ignorado: resposta HTML no lugar de JavaScript: {source}")
             return []
+
+        # Filtro de binário por conteúdo (mesmo quando a extensão não denuncia).
+        probe = text[:4096]
+        if "\x00" in probe:
+            with self.lock:
+                self.stats["binary_skipped"] += 1
+            self._log(f"{Fore.YELLOW}[!] Asset ignorado: conteúdo binário: {source}")
+            return []
+
         if looks_html and not item.local:
             fingerprint = (urlparse(source).hostname or "", hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest())
             with self.lock:
@@ -1393,16 +2475,21 @@ class Scanner:
                     return []
                 self.content_fingerprints.add(fingerprint)
 
+        kind = self._detect_kind(source, requested_suffix, content_type, text)
+        if kind == "css" and self.skip_css and not item.local:
+            with self.lock:
+                self.stats["skipped"] += 1
+            return []
+
         self._log(
-            f"{Fore.BLUE}[>] ANÁLISE (download {download_seconds:.2f}s, "
+            f"{Fore.BLUE}[>] ANÁLISE ({kind}, download {download_seconds:.2f}s, "
             f"{size} bytes): {source}"
         )
         analysis_started = time.monotonic()
-        is_source_map = source.lower().split("?", 1)[0].endswith(".map") or "source-map" in content_type
-        if is_source_map:
+        if kind == "sourcemap":
             self._analyze_source_map(text, source, context)
         else:
-            self._analyze(text, source, context)
+            self._analyze_document(text, source, context, kind)
         analysis_seconds = time.monotonic() - analysis_started
 
         discovery_started = time.monotonic()
@@ -1468,19 +2555,31 @@ class Scanner:
 
         print(
             f"\n{Fore.CYAN}[*] Processados: {self.stats['processed']} | "
-            f"Endpoints: {len(self.endpoints)} | Achados complementares: {len(self.findings)} | "
+            f"Endpoints: {len(self.endpoints)} | Rotas/links: {len(self.links)} | "
+            f"Achados complementares: {len(self.findings)} | "
             f"Tempo: {self.stats['scan_seconds']:.2f}s"
         )
 
 
+# ---------------------------------------------------------------------------
+# Relatórios
+# ---------------------------------------------------------------------------
+
+def curl_target(endpoint):
+    if endpoint.host:
+        return endpoint.url
+    return "https://HOST" + endpoint.route
+
+
 def build_curl(endpoint, insecure=True, timeout=15):
     method = endpoint.method.upper()
+    target = curl_target(endpoint)
     command = ["curl", "--globoff", "-i", "-sS", "--max-time", str(timeout)]
-    if insecure and endpoint.url.startswith("https://"):
+    if insecure and target.startswith("https://"):
         command.append("-k")
 
     if method == "WS":
-        command.extend(["-N", endpoint.url])
+        command.extend(["-N", target])
         return shlex.join(command)
 
     if method == "HEAD":
@@ -1491,6 +2590,18 @@ def build_curl(endpoint, insecure=True, timeout=15):
 
     if endpoint.auth_hint:
         command.extend(["-H", "Authorization: Bearer <TOKEN>"])
+    for header in endpoint.headers_hint:
+        lowered = header.lower()
+        if lowered in {"authorization", "accept"}:
+            continue
+        if lowered == "x-api-key":
+            command.extend(["-H", "X-API-Key: <API_KEY>"])
+        elif lowered in {"x-csrf-token", "x-xsrf-token"}:
+            command.extend(["-H", f"{header}: <CSRF_TOKEN>"])
+        elif lowered in {"x-auth-token", "apikey"}:
+            command.extend(["-H", f"{header}: <TOKEN>"])
+        elif lowered == "x-tenant-id":
+            command.extend(["-H", "X-Tenant-ID: <TENANT_ID>"])
 
     if method in {"POST", "PUT", "PATCH"}:
         command.extend(["-H", "Content-Type: application/json"])
@@ -1503,7 +2614,7 @@ def build_curl(endpoint, insecure=True, timeout=15):
             json.dumps(payload, ensure_ascii=False) if payload else "<PAYLOAD_JSON>",
         ])
 
-    command.append(endpoint.url)
+    command.append(target)
     return shlex.join(command)
 
 
@@ -1511,14 +2622,32 @@ def endpoint_to_dict(endpoint, insecure=True, timeout=15):
     return {
         "method": endpoint.method,
         "url": endpoint.url,
+        "route": endpoint.route,
+        "host": endpoint.host,
+        "scheme": endpoint.scheme,
+        "host_source": endpoint.host_source,
         "raw": endpoint.raw,
         "kind": endpoint.kind,
         "confidence": endpoint.confidence,
         "dynamic": endpoint.dynamic,
+        "group": endpoint.group,
+        "path_params": list(endpoint.path_params),
+        "query_params": list(endpoint.query_params),
         "body_fields": list(endpoint.body_fields),
+        "headers_hint": list(endpoint.headers_hint),
         "auth_hint": endpoint.auth_hint,
         "sources": sorted(endpoint.sources),
+        "references": list(endpoint.references),
         "curl": build_curl(endpoint, insecure, timeout),
+    }
+
+
+def link_to_dict(link):
+    return {
+        "value": link.value,
+        "kind": link.kind,
+        "external": link.external,
+        "sources": sorted(link.sources)[:10],
     }
 
 
@@ -1530,7 +2659,9 @@ def finding_to_dict(finding, redact=False):
         "description": finding.description,
         "recommendation": finding_guidance(finding.category),
         "secret": finding.secret,
+        "noise": finding.noise,
         "sources": sorted(finding.sources),
+        "references": list(finding.references),
     }
 
 
@@ -1540,6 +2671,19 @@ def finding_guidance(category):
     if category == "Email":
         return "Confirme se o contato deveria estar público e evite qualquer uso fora da avaliação autorizada."
     return FINDING_GUIDANCE.get(category, "Valide o contexto e o impacto manualmente antes de classificar o achado.")
+
+
+def endpoint_sort_key(endpoint):
+    host_rank = 0 if endpoint.host else 1
+    api_rank = 0 if looks_like_api(endpoint.route) else 1
+    return (
+        host_rank,
+        -CONFIDENCE_RANK.get(endpoint.confidence, 0),
+        api_rank,
+        len(endpoint.route),
+        endpoint.route,
+        endpoint.method,
+    )
 
 
 def write_private_text(path, content):
@@ -1554,70 +2698,138 @@ def write_private_text(path, content):
 
 
 def generate_report(scanner, output_file, redact_secrets=False, timeout=15):
-    endpoints = sorted(
-        scanner.endpoints.values(),
-        key=lambda endpoint: (endpoint.url, endpoint.method),
-    )
+    endpoints = sorted(scanner.endpoints.values(), key=endpoint_sort_key)
     severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
     findings = sorted(
         scanner.findings.values(),
         key=lambda finding: (severity_order.get(finding.severity, 9), finding.category, finding.value),
     )
+    with_host = [endpoint for endpoint in endpoints if endpoint.host]
+    without_host = [endpoint for endpoint in endpoints if not endpoint.host]
+    internal_links = sorted(
+        (link for link in scanner.links.values() if not link.external),
+        key=lambda item: item.value,
+    )
+    external_links = sorted(
+        (link for link in scanner.links.values() if link.external),
+        key=lambda item: item.value,
+    )
+    external_hosts = sorted(scanner.external_hosts.items(), key=lambda item: (-item[1], item[0]))
+    external_by_host: dict[str, list[str]] = {}
+    for link in external_links:
+        host = urlparse(link.value).netloc.lower()
+        if host and len(external_by_host.get(host, [])) < 3:
+            external_by_host.setdefault(host, []).append(link.value)
 
     lines = [
         "BIRD-CRAFTJS — RELATÓRIO UNIFICADO",
         f"Versão: {TOOL_VERSION}",
         f"Gerado em: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Escopo: {scanner.scope_domain or '(não informado)'}",
         "=" * 88,
         "",
         "RESUMO",
         f"  Alvos carregados: {scanner.stats['loaded']}",
-        f"  Entradas estáticas ignoradas: {scanner.stats['input_skipped']}",
+        f"  Entradas de mídia/binário ignoradas: {scanner.stats['input_skipped']}",
         f"  Entradas inválidas ignoradas: {scanner.stats['invalid_input']}",
         f"  Documentos/assets processados: {scanner.stats['processed']}",
+        f"    HTML: {scanner.stats['html_documents']} | JS/map: {scanner.stats['source_maps']} source maps"
+        f" | JSON: {scanner.stats['json_documents']} | XML: {scanner.stats['xml_documents']}"
+        f" | CSS: {scanner.stats['css_documents']} | texto: {scanner.stats['text_documents']}",
         f"  Assets descobertos: {scanner.stats['assets_discovered']}",
         f"  Source maps analisados: {scanner.stats['source_maps']}",
         f"  Falhas de leitura/rede: {scanner.stats['errors']}",
         f"  Itens não processados: {scanner.stats['skipped']}",
+        f"  Conteúdo binário ignorado por conteúdo: {scanner.stats['binary_skipped']}",
         f"  Prazo global atingido: {'sim' if scanner.stats['deadline_reached'] else 'não'}",
         f"  Conteúdo analisado: {scanner.stats['bytes']} bytes",
         f"  Respostas truncadas no limite: {scanner.stats['truncated']}",
-        f"  Endpoints de API únicos: {len(endpoints)}",
+        f"  Endpoints de API únicos: {len(endpoints)} "
+        f"(com host: {len(with_host)} | rota relativa: {len(without_host)})",
+        f"  Rotas/links estáticos: {len(internal_links)} internos | {len(external_links)} externos",
+        f"  Hosts externos referenciados: {len(external_hosts)}",
+        f"  Formulários HTML detectados: {scanner.stats['forms_found']}",
+        f"  Indicadores de baixo sinal suprimidos: {scanner.stats['noise_suppressed']}",
         f"  Outros achados únicos: {len(findings)}",
         f"  Tempo total do scan: {scanner.stats['scan_seconds']:.2f} segundos",
         "",
         "NOTA DE USO",
-        "  Execute os curls somente em ativos autorizados. Substitua valores entre <...> e",
-        "  placeholders entre {...}. Para operações POST/PUT/PATCH, revise o JSON antes do teste.",
+        "  O host da API NÃO é deduzido a partir da origem do arquivo analisado.",
+        "  * 'host determinado'  -> veio de URL absoluta ou baseURL declarada no próprio código;",
+        "  * 'host não determinado' -> a rota é relativa; o curl usa https://HOST como marcador.",
+        "  Substitua HOST, <TOKEN>, <API_KEY> e <...> antes de executar. Parâmetros dinâmicos",
+        "  aparecem como :nome (ex.: /users/:id). Revise o JSON de payload antes de POST/PUT/PATCH.",
         "",
         "=" * 88,
-        "ENDPOINTS DE API E COMO TESTAR",
+        "ENDPOINTS DE API — HOST DETERMINADO NO CÓDIGO",
         "=" * 88,
     ]
 
-    if not endpoints:
-        lines.append("\nNenhum endpoint de API foi reconstruído.")
-    for index, endpoint in enumerate(endpoints, start=1):
+    if not with_host:
+        lines.append("\nNenhum endpoint com host determinado.")
+    for index, endpoint in enumerate(with_host, start=1):
         lines.extend(
             [
                 "",
                 f"[{index}] {endpoint.method} {endpoint.url}",
                 f"    Confiança: {endpoint.confidence} | Origem da detecção: {endpoint.kind}",
+                f"    Host: {endpoint.host} ({HOST_SOURCE_LABEL.get(endpoint.host_source, endpoint.host_source)})",
                 f"    Expressão/rota original: {endpoint.raw}",
-                f"    Dinâmico: {'sim' if endpoint.dynamic else 'não'}",
+                f"    Dinâmico: {'sim' if endpoint.dynamic else 'não'}"
+                f" | Path params: {', '.join(endpoint.path_params) if endpoint.path_params else 'nenhum'}",
+                f"    Query params: {', '.join(endpoint.query_params) if endpoint.query_params else 'nenhum'}",
                 f"    Campos de corpo inferidos: {', '.join(endpoint.body_fields) if endpoint.body_fields else 'nenhum'}",
+                f"    Cabeçalhos observados: {', '.join(endpoint.headers_hint) if endpoint.headers_hint else 'nenhum'}",
                 f"    Autenticação observada: {'sim' if endpoint.auth_hint else 'não/inconclusivo'}",
                 "    Encontrado em:",
-            ]
-        )
-        lines.extend(f"      - {source}" for source in sorted(endpoint.sources))
-        lines.extend(
-            [
+                *[f"      - {reference}" for reference in endpoint.references],
                 "    CURL PARA TESTE:",
                 f"      {build_curl(endpoint, not scanner.verify_tls, timeout)}",
                 "-" * 88,
             ]
         )
+
+    lines.extend(["", "=" * 88, "ROTAS DE API — HOST NÃO DETERMINADO (RELATIVAS)", "=" * 88])
+    if not without_host:
+        lines.append("\nNenhuma rota relativa reconstruída.")
+    for index, endpoint in enumerate(without_host, start=1):
+        lines.extend(
+            [
+                "",
+                f"[{index}] {endpoint.method} {endpoint.route}",
+                f"    Confiança: {endpoint.confidence} | Origem da detecção: {endpoint.kind}"
+                f" | Host: {HOST_SOURCE_LABEL.get(endpoint.host_source, endpoint.host_source)}",
+                f"    Expressão original: {endpoint.raw}",
+                f"    Dinâmico: {'sim' if endpoint.dynamic else 'não'}"
+                f" | Path params: {', '.join(endpoint.path_params) if endpoint.path_params else 'nenhum'}"
+                f" | Query params: {', '.join(endpoint.query_params) if endpoint.query_params else 'nenhum'}",
+                f"    Campos de corpo inferidos: {', '.join(endpoint.body_fields) if endpoint.body_fields else 'nenhum'}",
+                f"    Autenticação observada: {'sim' if endpoint.auth_hint else 'não/inconclusivo'}",
+                "    Encontrado em:",
+                *[f"      - {reference}" for reference in endpoint.references],
+                "    CURL PARA TESTE (defina HOST após confirmar o serviço real):",
+                f"      {build_curl(endpoint, not scanner.verify_tls, timeout)}",
+                "-" * 88,
+            ]
+        )
+
+    lines.extend(["", "=" * 88, f"ROTAS E LINKS INTERNOS DESCOBERTOS ESTATICAMENTE ({len(internal_links)})", "=" * 88])
+    if not internal_links:
+        lines.append("\nNenhuma rota/link interno encontrado.")
+    for index, link in enumerate(internal_links[:2000], start=1):
+        lines.append(f"[{index}] {link.value}  [{link.kind}]")
+    if len(internal_links) > 2000:
+        lines.append(f"... {len(internal_links) - 2000} item(ns) adicionais no JSON.")
+
+    lines.extend(["", "=" * 88, f"REFERÊNCIAS EXTERNAS ({len(external_hosts)} hosts)", "=" * 88])
+    if not external_links:
+        lines.append("\nNenhuma referência externa encontrada no código analisado.")
+    for index, (host, count) in enumerate(external_hosts[:60], start=1):
+        lines.append(f"[{index}] {host} — {count} referência(s)")
+        lines.extend(f"      - {value}" for value in external_by_host.get(host, []))
+    if len(external_hosts) > 60:
+        lines.append(f"... {len(external_hosts) - 60} host(s) adicional(is) no JSON.")
+    lines.append("  Referências externas são apenas inventário: não foram requisitadas.")
 
     slowest = sorted(scanner.timings, key=lambda timing: timing.total_seconds, reverse=True)[:15]
     lines.extend(["", "=" * 88, "DIAGNÓSTICO DE DESEMPENHO", "=" * 88])
@@ -1649,10 +2861,10 @@ def generate_report(scanner, output_file, redact_secrets=False, timeout=15):
                 f"    Descrição: {finding.description}",
                 f"    Validação sugerida: {finding_guidance(finding.category)}",
                 "    Encontrado em:",
+                *[f"      - {reference}" for reference in finding.references],
+                "-" * 88,
             ]
         )
-        lines.extend(f"      - {source}" for source in sorted(finding.sources))
-        lines.append("-" * 88)
 
     write_private_text(output_file, "\n".join(lines) + "\n")
     print(f"{Fore.GREEN}[OK] Relatório salvo: {output_file}")
@@ -1665,10 +2877,25 @@ def generate_json_report(scanner, output_file, redact_secrets=False, timeout=15)
         "scope_domain": scanner.scope_domain,
         "generated_at": datetime.now().astimezone().isoformat(),
         "stats": dict(scanner.stats),
+        "schema": {
+            "endpoint": ["method", "url", "route", "host", "host_source", "kind", "confidence",
+                         "path_params", "query_params", "body_fields", "headers_hint",
+                         "sources", "references", "curl"],
+            "host_policy": "host preenchido apenas com URL absoluta ou baseURL declarada; "
+                           "rotas relativas usam url = rota e curl com marcador HOST",
+        },
         "timings": [timing.__dict__ for timing in scanner.timings],
         "endpoints": [
             endpoint_to_dict(endpoint, not scanner.verify_tls, timeout)
-            for endpoint in sorted(scanner.endpoints.values(), key=lambda item: (item.url, item.method))
+            for endpoint in sorted(scanner.endpoints.values(), key=endpoint_sort_key)
+        ],
+        "links": [
+            link_to_dict(link)
+            for link in sorted(scanner.links.values(), key=lambda item: (item.external, item.value))
+        ],
+        "external_hosts": [
+            {"host": host, "references": count}
+            for host, count in sorted(scanner.external_hosts.items(), key=lambda item: (-item[1], item[0]))
         ],
         "findings": [
             finding_to_dict(finding, redact_secrets)
@@ -1679,11 +2906,15 @@ def generate_json_report(scanner, output_file, redact_secrets=False, timeout=15)
     print(f"{Fore.GREEN}[OK] JSON salvo: {output_file}")
 
 
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="Analisa páginas, JavaScript e source maps para reconstruir endpoints de API."
+        description="Analisa páginas, JavaScript, JSON, XML, CSS e source maps para reconstruir rotas e endpoints."
     )
-    parser.add_argument("input", nargs="?", help="arquivo de alvos, arquivo JS/HTML/map ou URL")
+    parser.add_argument("input", nargs="?", help="arquivo de alvos, arquivo textual ou URL")
     parser.add_argument("-f", "--file", dest="input_file", help="compatibilidade: arquivo de alvos ou fonte")
     parser.add_argument("-t", "--threads", type=int, default=10, help="threads simultâneas (padrão: 10)")
     parser.add_argument("-o", "--output", default=DEFAULT_OUTPUT, help=f"relatório TXT (padrão: {DEFAULT_OUTPUT})")
@@ -1702,19 +2933,35 @@ def build_parser():
         help="prazo global do scan em segundos; 0 desativa (padrão: 180)",
     )
     parser.add_argument("--default-scheme", choices=("https", "http"), default="https")
-    parser.add_argument("--base-url", help="URL base para resolver rotas de arquivos JS locais")
-    parser.add_argument("--scope-domain", help="domínio raiz autorizado; URLs externas são descartadas")
-    parser.add_argument("--verify-tls", action="store_true", help="valida certificados TLS (modo antigo era inseguro)")
+    parser.add_argument("--base-url", help="URL base para resolver rotas de arquivos locais")
+    parser.add_argument("--scope-domain", help="domínio raiz autorizado; hosts externos são inventariados, não testados")
+    parser.add_argument("--verify-tls", action="store_true", help="valida certificados TLS")
     parser.add_argument("--include-external-assets", action="store_true", help="baixa scripts de hosts externos")
     parser.add_argument("--include-subdomains", action="store_true", help="permite assets em subdomínios dos alvos")
     parser.add_argument(
-        "--include-static-assets", action="store_true",
-        help="inclui CSS, imagens, fontes e mídia quando aparecem no arquivo de alvos",
+        "--include-media", dest="include_media", action="store_true",
+        help="inclui CSS/imagens/fontes/mídia/binários na análise (desativado por padrão)",
     )
+    parser.add_argument(
+        "--skip-css", action="store_true", help="não baixa/analisa folhas de estilo CSS",
+    )
+    parser.add_argument(
+        "--follow-links", action="store_true",
+        help="segue links HTML internos (a, area, iframe) além de scripts, respeitando --max-assets",
+    )
+    parser.add_argument(
+        "--assume-source-origin", action="store_true",
+        help="preenche o host com a origem do documento (comportamento antigo); desativado por padrão",
+    )
+    parser.add_argument(
+        "--include-noise", action="store_true",
+        help="inclui indicadores de baixo sinal (e-mail, IPv4, caminhos locais) nos relatórios",
+    )
+    parser.add_argument("--max-links", type=int, default=DEFAULT_MAX_LINKS, help=f"limite de rotas/links (padrão: {DEFAULT_MAX_LINKS})")
     chunk_group = parser.add_mutually_exclusive_group()
     chunk_group.add_argument(
         "--follow-chunks", dest="follow_chunks", action="store_true",
-        help="segue referências literais a outros chunks JS/map",
+        help="segue referências literais a outros chunks JS/map/json",
     )
     chunk_group.add_argument(
         "--no-follow-chunks", dest="follow_chunks", action="store_false",
@@ -1747,7 +2994,10 @@ def main(argv=None):
         build_parser().error("--threads deve estar entre 1 e 100")
     if args.depth is not None and not 0 <= args.depth <= 5:
         build_parser().error("--depth deve estar entre 0 e 5")
-    if args.max_assets < 1 or args.max_mb <= 0 or args.timeout <= 0 or args.retries < 0 or args.delay < 0 or args.scan_timeout < 0:
+    if (
+        args.max_assets < 1 or args.max_mb <= 0 or args.timeout <= 0 or args.retries < 0
+        or args.delay < 0 or args.scan_timeout < 0 or args.max_links < 1
+    ):
         build_parser().error("limites, timeout, retries e delay devem usar valores válidos")
 
     if not args.verify_tls:
@@ -1766,9 +3016,14 @@ def main(argv=None):
         include_subdomains=args.include_subdomains,
         base_url=args.base_url,
         scan_timeout=args.scan_timeout,
-        include_static_inputs=args.include_static_assets,
+        include_media=args.include_media,
         follow_chunks=False,
         scope_domain=args.scope_domain,
+        follow_links=args.follow_links,
+        max_links=args.max_links,
+        assume_origin=args.assume_source_origin,
+        include_noise=args.include_noise,
+        skip_css=args.skip_css,
     )
 
     try:
@@ -1784,12 +3039,13 @@ def main(argv=None):
         scanner.depth = infer_default_depth(items)
     scanner.follow_chunks = args.follow_chunks if args.follow_chunks is not None else len(items) == 1
 
-    print(f"\n{Fore.CYAN}BIRD-CRAFTJS v{TOOL_VERSION} — scanner unificado")
+    print(f"\n{Fore.CYAN}BIRD-CRAFTJS v{TOOL_VERSION} — scanner unificado (rota-first)")
     depth_mode = f"{scanner.depth} ({'automática' if args.depth is None else 'manual'})"
     chunks_mode = "sim" if scanner.follow_chunks else "não (lista protegida contra expansão)"
+    host_mode = "origem do documento (legado)" if scanner.assume_origin else "somente host evidenciado"
     print(
         f"{Fore.BLUE}[*] Alvos iniciais: {len(items)} | threads: {args.threads} | "
-        f"profundidade: {depth_mode} | seguir chunks: {chunks_mode}"
+        f"profundidade: {depth_mode} | seguir chunks: {chunks_mode} | host: {host_mode}"
     )
     scanner.run(items)
     generate_report(scanner, args.output, args.redact_secrets, int(args.timeout))

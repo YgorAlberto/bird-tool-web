@@ -1,0 +1,1 @@
+{"version":3,"sources":["webpack:///src/api.ts"],"sourcesContent":["export const api = axios.create({baseURL:'https://api.example.com/v9'});\nexport const get = () => api.get('/things/${id}');\n"]}

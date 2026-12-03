@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="refresh" content="30; url=/api/v1/session/keepalive">
+  <base href="/app/">
+  <title>Fixture BIRD</title>
+  <link rel="preload" as="script" href="/assets/app.js">
+  <link rel="modulepreload" href="/assets/chunk-1.mjs">
+  <link rel="stylesheet" href="/assets/style.css">
+  <link rel="icon" href="/assets/favicon.png">
+  <script src="/assets/app.js" defer></script>
+  <script type="application/json" id="bootstrap">
+    {"apiUrl": "/api/v2", "endpoints": ["/api/v2/orders", "/api/v2/orders/{orderId}/items"], "nested": {"href": "https://api.example.com/v3/catalog"}}
+  </script>
+  <script>
+    window.__NEXT_DATA__ = {"props":{"pageProps":{"next":"/api/v1/next-step"}}};
+  </script>
+</head>
+<body>
+  <nav>
+    <a href="/dashboard">Dashboard</a>
+    <a href="/admin/users?page=1">Admin</a>
+    <a href="https://docs.example.org/guide">Docs externo</a>
+    <a href="/blog/como-fazer">Blog</a>
+    <a href="/assets/logo.png">Logo</a>
+    <a href="#top">Topo</a>
+    <a href="javascript:void(0)">Noop</a>
+  </nav>
+  <img src="/assets/banner.jpg" alt="">
+  <iframe src="/embed/widget"></iframe>
+  <form action="/api/v1/auth/login" method="post" id="login">
+    <input name="user">
+    <input type="password" name="secret">
+    <button type="submit" formaction="/api/v1/auth/login/2fa">Entrar</button>
+  </form>
+  <form action="/search" method="get"><input name="q"></form>
+  <button onclick="window.location='/api/v1/onboarding/step-2'">Próximo</button>
+  <div data-endpoint="/api/v1/experiments/flags" data-src="/assets/lazy.js"></div>
+  <script>
+    const docs = "https://api.stripe.com/v1/charges";
+    console.log("/api/v1/inline");
+  </script>
+</body>
+</html>

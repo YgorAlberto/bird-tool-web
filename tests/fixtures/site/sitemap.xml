@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>/api/v6/sitemap-endpoint</loc></url>
+  <url><loc>https://127.0.0.1:8765/api/v6/other</loc></url>
+</urlset>

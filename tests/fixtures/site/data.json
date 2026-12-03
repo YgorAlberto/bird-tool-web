@@ -1,0 +1,1 @@
+{"openapi":"3.0.1","paths":{"/api/v5/accounts":{"get":{"operationId":"listAccounts"}},"/api/v5/accounts/{id}":{"delete":{}}},"basePath":"/api/v5","links":["/api/v5/reports?format=csv","https://api.example.com/v5/webhooks"]}

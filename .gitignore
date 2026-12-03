@@ -1,0 +1,15 @@
+# Saídas geradas durante a execução (nunca versionar)
+OUT-WEB-BIRD/
+dashboard/
+target-full.txt
+output-craftjs.txt
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Temporários/editor
+*.tmp
+*.swp
+.DS_Store

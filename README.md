@@ -15,21 +15,49 @@ echo "dominio-autorizado.example" > target.txt
 
 O script normaliza o domínio, grava o escopo atual em `OUT-WEB-BIRD/.current-scope` e usa esse valor para filtrar o relatório e a IA. Nada deve ficar fixo nos scripts: cada execução deve refletir somente o domínio corrente e seus subdomínios.
 
+## Estrutura do diretório
+
+Tudo o que está aqui é usado por algum passo do fluxo — não há cópias antigas nem
+saídas geradas versionadas (ver `.gitignore`).
+
+| Arquivo | Papel |
+| --- | --- |
+| `BIRD-TOOL-WEB-v4.sh` | orquestrador do fluxo completo |
+| `dependencias.sh` | instala/atualiza as dependências |
+| `target.txt` | escopo da execução (um domínio) |
+| `parsing-domains.sh` | consolida subdomínios + Certificate Transparency em `target-full.txt` |
+| `domain-validator.sh` | valida a resolução dos subdomínios |
+| `tool-katana.sh` | crawl com Katana (duas passadas) |
+| `tool-assetfinder.sh`, `tool-sublist3r.sh`, `tool-subfinder.sh` | descoberta de subdomínios |
+| `tool-urlfinder.sh`, `tool-hakrawler.sh`, `tool-waybackurl.sh`, `tool-gau.sh` | coleta de URLs |
+| `tool-dnsrecon.sh`, `tool-dnsenum.sh`, `tool-fierce.sh` | enumeração DNS |
+| `tool-bird-craftjs.sh` + `tool-bird-craftjs-v2.py` | análise estática de rotas/links (motor rota-first) |
+| `tool-bird-final-findings.sh` + `bird-final-findings.py` | checagens HTTP/TLS/headers/métodos |
+| `tool-web-dashboard.sh` | gera o relatório HTML |
+| `tool-web-ai-analysis.sh` + `bird-ai-analysis.py` | análise IA em segundo plano |
+| `status.sh` | monitor do fluxo em terminal separado (`./status.sh 5`) |
+| `tests/` | teste de fumaça e fixtures locais |
+| `README.md` | esta documentação |
+
+São gerados em tempo de execução e ficam fora do versionamento: `OUT-WEB-BIRD/`,
+`dashboard/`, `target-full.txt` e `output-craftjs.txt`.
+
 ## Instalação
 
 ```bash
-chmod +x *.sh
 ./dependencias.sh
 ```
 
-O script principal também pergunta, de forma interativa, se você deseja instalar ou atualizar dependências antes da execução.
+Os scripts já vêm com permissão de execução (basta `chmod +x *.sh` se o seu clone
+perder o bit). O script principal também pergunta, de forma interativa, se você
+deseja instalar ou atualizar dependências antes da execução.
 
 ## Fluxo de execução
 
 ```text
 Descoberta inicial
   → Katana
-  → parsing dos domínios
+  → parsing dos domínios (+ Certificate Transparency no crt.name)
   → validação dos subdomínios
   → segunda rodada das ferramentas principais
   → Katana novamente
@@ -40,6 +68,39 @@ Descoberta inicial
 ```
 
 O Katana roda duas vezes: uma após a primeira fase de descoberta e outra depois da validação/segunda rodada das ferramentas.
+
+## Subdomínios: parsing + Certificate Transparency
+
+`./parsing-domains.sh` continua fazendo o que fazia (varre `OUT-WEB-BIRD/`, extrai os
+hostnames do escopo e grava `target-full.txt`). Ele agora **complementa** a lista com
+Certificate Transparency:
+
+```text
+GET https://crt.name/v1/search?apex=<domínio do target.txt>
+```
+
+- a resposta é texto simples, um hostname por linha;
+- o resultado é normalizado (minúsculas, sem `\r`), filtrado por hostname válido e
+  por escopo, e entra em `target-full.txt` com `sort -u` — **sem duplicidade**;
+- wildcards (`*.exemplo.com`), domínios de terceiros e mensagens de erro da API são
+  descartados;
+- se o `target.txt` trouxer um subdomínio, o serviço responde
+  `invalid apex: not an apex (eTLD+1 is exemplo.com)`; o script usa esse eTLD+1 como
+  apex e filtra a lista por ele;
+- `domain-validator.sh` continua lendo `target-full.txt`, então os novos subdomínios
+  entram naturalmente na segunda rodada do fluxo.
+
+Variáveis opcionais:
+
+```bash
+BIRD_CRT_NAME=0        # desativa a consulta (modo offline)
+BIRD_CRT_TIMEOUT=25    # timeout da consulta em segundos
+BIRD_CRT_MAX=50000     # teto de linhas aceitas da resposta
+BIRD_CRT_URL=...       # endpoint alternativo (usado nos testes)
+```
+
+Para escopos grandes, diminua `BIRD_CRT_MAX` — cada nome novo passa por `host` no
+`domain-validator.sh`.
 
 ## Script principal
 
@@ -60,7 +121,7 @@ Quando a IA é ativada, o relatório HTML já fica pronto antes dela terminar. D
 OUT-WEB-BIRD/<target>/
   <target>-FULL-URLs
   <target>-bird-craftjs
-  <target>-bird-craftjs.json
+  <target>-bird-craftjs.json   (endpoints com rota/host/evidências + links estáticos)
   <target>-bird-final-findings.json
   <target>-bird-ai-findings.json
   <target>-bird-ai-manifest.json
@@ -135,6 +196,39 @@ Links longos e referências usam contraste alto e quebra de linha para leitura m
 
 Integra no relatório principal os achados HTTP/TLS/headers/métodos gerados pelo `bird-final-findings.py`, agrupando comportamentos importantes sem repetir listas gigantes de URLs.
 
+## Política de rotas e hosts (Bird-CraftJS v3.2 / IA v1.4)
+
+A rota é a unidade primária da análise. O host só é preenchido quando o próprio
+código analisado o revela:
+
+| Origem do host | Quando acontece | Exemplo |
+| --- | --- | --- |
+| `explicit` | URL absoluta escrita no código | `fetch("https://api.example.com/v1/users")` |
+| `declared-base` / `declared-base-relative` | `baseURL`/`apiUrl`/`basePath` declarado no cliente | `axios.create({baseURL:"/api/v2"})` + `.get("/users")` |
+| `html-relative` | `action`/`href` de HTML resolvido pela URL do documento (semântica HTML) | `<form action="/login">` |
+| `unresolved` | rota relativa sem base declarada | `fetch("/api/v1/orders")` |
+
+Consequências práticas:
+
+- o domínio/subdomínio que serve o `.js` **não** é usado como domínio da API;
+- rotas relativas são exportadas como rota (`/api/v1/orders`) e o curl de teste usa
+  o marcador `https://HOST`, que você substitui depois de confirmar o serviço real;
+- URLs absolutas de terceiros (outro domínio) entram apenas no inventário
+  `external_hosts`/`links` — são evidência de onde a API pode estar, **sem** requisição;
+- `--assume-source-origin` restaura o comportamento antigo (host = origem do arquivo)
+  para quem quiser esse modo explicitamente.
+
+Limpeza aplicada às rotas:
+
+- `${expr}`, `{expr}`, `{{expr}}`, `<expr>` e `%7B...%7D` viram `:param` (`/users/:id`);
+- fragmentos de concatenação, aspas, espaços, tags, `{{` órfão e chaves desbalanceadas
+  são descartados — nenhuma rota sai com `{` ou `}` pendente;
+- a query é reduzida às chaves (`?page=&limit=`), com valores longos/segredosos vazios;
+- bases soltas (`/api`, `/v1`), assets (`.js`, `.css`, `.png`…) e páginas editoriais
+  não viram endpoint;
+- e-mail, IPv4, caminhos locais e e-mails de exemplo ficam fora do relatório
+  (contados em `stats.noise_suppressed`); use `--include-noise` para vê-los.
+
 ## Bird-CraftJS
 
 O wrapper permanece simples e em linha única:
@@ -156,23 +250,45 @@ A ferramenta operacional é:
 tool-bird-craftjs-v2.py
 ```
 
-A versão anterior permanece no diretório como:
-
-```text
-tool-bird-craftjs-legacy.py
-```
-
-Isso permite comparar outputs antigos e novos sem precisar alterar os demais scripts que já chamavam o nome antigo.
+O wrapper mantém o nome antigo para não alterar quem já o chamava, mas o motor é
+sempre o `v2` — não há versão anterior no diretório.
 
 O scanner:
 
 - respeita o domínio raiz autorizado e subdomínios;
 - bloqueia entradas externas e redirecionamentos fora de escopo;
-- ignora imagens, CSS, fontes, mídia e respostas sem valor técnico;
-- analisa HTML, JavaScript, chunks e source maps;
-- extrai endpoints, métodos, parâmetros, auth, chaves e padrões sensíveis;
+- ignora imagens, vídeos, fontes, arquivos compactados e respostas binárias;
+- analisa **todo arquivo textual com dado útil**: HTML/HTM, JS/TS, chunks,
+  source maps, JSON, JSON-LD, webmanifest, XML/SVG-XML, sitemap, robots.txt,
+  CSS, YAML, INI/CONF/PROPERTIES, CSV, SQL, `.graphql`, `.env`, logs e afins;
+- faz scraping estático de rotas/links em HTML (`a`, `area`, `form`+`method`,
+  `iframe`, `link`, `meta refresh`, `data-*`, `base`), JSON embutido
+  (`__NEXT_DATA__`, `script[type=application/json]`), OpenAPI/Swagger (`paths`,
+  `basePath`, `servers`), sitemap (`<loc>`), `robots.txt` e `url()` de CSS;
+- reconhece chamadas reais: `fetch`, axios/ky/http, XHR, `$.ajax`, `router.get/app.post`,
+  `WebSocket`, `EventSource`, `new URL(...)`, `.concat()`, `[...].join()`, template
+  literals e concatenação com `+`, além de `url:`/`endpoint:` em objetos de configuração;
+- extrai método, host evidenciado, path/query params, campos de corpo inferidos,
+  cabeçalhos observados, confiança, origem da detecção e a linha exata (`arquivo#L12`);
+- separa endpoints (API/rotas interessantes) de links (inventário estático) e de
+  hosts externos referenciados;
 - reduz falsos positivos de segredo usando contexto, formato e entropia;
 - grava TXT e JSON para consumo do dashboard.
+
+Flags novas (todas opcionais, o comportamento padrão continua o do wrapper):
+
+```bash
+--follow-links           # segue links HTML internos (a/area/iframe), respeitando --max-assets
+--include-media          # inclui CSS/imagens/mídia/binários (antes: --include-static-assets)
+--skip-css               # não baixa/analisa CSS
+--assume-source-origin   # host = origem do documento (comportamento antigo)
+--include-noise          # inclui e-mail/IPv4/caminhos locais no relatório
+--max-links N            # limite de rotas/links inventariados (padrão: 20000)
+```
+
+Entradas de lista de alvos (`.txt`, `.list`, `.urls`, `FULL-URLs`) continuam sendo
+tratadas como lista de URLs; um `.txt` com páginas/JSON de verdade é tratado como
+documento a analisar.
 
 ## Bird Final Findings
 
@@ -232,8 +348,9 @@ No fluxo normal, ela só começa depois que o relatório principal já foi gerad
 
 A IA:
 
-- lê os arquivos textuais úteis dentro de `OUT-WEB-BIRD/<target>/`;
-- ignora imagens, CSS, fontes, mídia e binários;
+- lê os arquivos textuais úteis dentro de `OUT-WEB-BIRD/<target>/`
+  (HTML, JS, JSON, XML, CSS, robots, sitemap, YAML, `.env`, logs…);
+- ignora imagens, fontes, mídia e binários;
 - reanalisa URLs, subdomínios, IPs e links dentro do escopo autorizado;
 - baixa e analisa apenas JavaScript pertencente ao domínio raiz e subdomínios;
 - processa `robots.txt`, `sitemap.xml` e índices de sitemap;
@@ -246,9 +363,72 @@ A IA:
 - remove achados baseados em HTTP 404, páginas editoriais/blog e conteúdo sem impacto prático;
 - reporta somente achados relevantes e confirmáveis.
 
-O inventário de endpoints de API aparece separado dos achados. Ele mostra método, endpoint completo e as fontes exatas onde o endpoint foi encontrado.
+O inventário de endpoints de API aparece separado dos achados. Ele mostra método,
+rota, host (quando evidenciado), `host_source`, parâmetros e as fontes exatas onde o
+endpoint foi encontrado. Rotas sem host aparecem como rota (`/api/v1/x`), sem link
+quebrado e sem domínio inventado. O JSON também traz `links` (rotas/links do scraping
+estático) e `external_hosts` (domínios de terceiros citados no código).
+
+O JSON do Bird-CraftJS é importado diretamente (`ingest_craftjs_payload`), preservando
+a política de host do produtor e evitando reprocessar as mesmas strings.
+
+### Segunda leitura (visão profunda)
+
+Depois da triagem, a IA faz uma **segunda leitura de todos os arquivos textuais** que o
+Bird-CraftJS processou — HTML, JS/TS, chunks, source maps, JSON/JSON-LD, XML, sitemap,
+robots, CSS, YAML, INI, CSV, SQL, GraphQL, `.env` e logs — com um ângulo diferente do
+inventário de rotas. Para cada arquivo ela calcula:
+
+- **tema** (`api`, `client`, `config`, `business`, `docs`, `infra`, `geral`);
+- **tecnologias** por fingerprint (Next/Nuxt/React, axios, GraphQL, OpenAPI/Swagger,
+  Spring, Django, Laravel, WordPress, Shopify, Firebase, Supabase, Stripe, Auth0/Okta,
+  Keycloak, Sentry…);
+- **sinks de cliente** (`innerHTML`, `eval`, `document.write`, `postMessage`, location
+  dinâmico) e **storage** de token (`localStorage`, `sessionStorage`, cookie, IndexedDB);
+- **autenticação** observada (OAuth2/OIDC, JWT, Basic, Bearer, API key, CSRF, MFA, SAML);
+- **lógica de negócio** no cliente (feature flag, papéis/permissões, preço/desconto,
+  quota/limite, estado de pagamento, tenant);
+- **segredos** (com amostra mascarada), **chaves de configuração**, **operações GraphQL**,
+  **caminhos de source map** (sem `node_modules`), **hosts internos/externos** e
+  **comentários** com TODO/FIXME/SECURITY;
+- **risco 0–100** com faixa (`crítico`, `alto`, `médio`, `baixo`, `informativo`) e os
+  motivos que o compuseram.
+
+Com o Ollama ativo, as evidências são agrupadas **por tema** (não por arquivo): cada
+lote recebe uma instrução específica (superfície de API, cliente, configuração,
+negócio, documentação, infraestrutura). Pacotes agregados — inventário de API,
+hosts externos, mapa de risco por arquivo e sinais de regra de negócio — dão à segunda
+leitura a correlação entre arquivos. O modelo devolve também `files[]` com uma nota
+curta por arquivo, exibida na página `IA Findings`.
+
+Flags:
+
+```bash
+--deep-max-files 400    # arquivos detalhados no JSON (0 = sem limite); o resumo cobre todos
+--deep-max-chars 400000 # caracteres por arquivo na análise profunda
+```
+
+Saída no JSON (`<target>-bird-ai-findings.json`):
+
+```text
+deep_analysis.summary   → files, by_kind, by_theme, by_risk_band, technologies,
+                          signals, highest_risk, average_risk
+deep_analysis.files     → por arquivo: kind, bytes, lines, endpoints, risk,
+                          risk_band, risk_reasons, technology, sinks, client_storage,
+                          auth, business, secrets, comments, graphql_operations,
+                          config_keys, api_operations, internal_hosts, external_hosts,
+                          source_map_sources, highlights, theme
+deep_analysis.llm_notes → notas por arquivo devolvidas pela segunda leitura
+```
+
+No dashboard, a página `IA Findings` ganhou a seção **Leitura profunda por arquivo**
+(risco, tema, endpoints, destaques, sinais e nota da IA, com busca e filtro por faixa).
 
 ### Ollama e limites
+
+A IA reaproveita a mesma limpeza de rotas do Bird-CraftJS e nunca deduz o domínio da
+API a partir da origem do arquivo. `--no-llm` executa apenas a parte determinística
+(útil para testar sem Ollama); `--assume-source-origin` restaura o comportamento antigo.
 
 Variáveis úteis:
 
@@ -282,7 +462,9 @@ Parâmetros importantes:
 - `--bucket-limit`: limita nomes testados em buckets AWS/GCP;
 - `--rdap-limit`: limita enriquecimento RDAP de IPs;
 - `--sitemap-limit`: limita documentos sitemap processados;
-- `--sitemap-url-limit`: limita URLs incorporadas a partir de sitemaps.
+- `--sitemap-url-limit`: limita URLs incorporadas a partir de sitemaps;
+- `--no-llm`: só extração determinística, sem Ollama;
+- `--assume-source-origin`: host = origem do arquivo quando não há base declarada.
 
 Para acelerar bastante a IA em máquinas menores:
 
@@ -303,6 +485,18 @@ Também é possível desativar partes ativas:
 ```
 
 Mesmo com limites menores, a extração determinística dos arquivos textuais úteis permanece ativa.
+
+## Testes
+
+```bash
+bash tests/smoke-test.sh
+```
+
+O script sobe um servidor local com fixtures (`tests/fixtures/site`), roda o
+Bird-CraftJS e a análise IA em modo `--no-llm`, e valida: ausência de `{`/`}` nas
+rotas, host só com evidência, expansão de OpenAPI, formulários, links estáticos,
+hosts externos e ausência de domínio inventado. Não toca em `OUT-WEB-BIRD/` nem em
+`dashboard/`.
 
 ## Regenerar somente o relatório
 

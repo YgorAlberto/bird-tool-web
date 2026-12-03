@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# Teste de fumaça do Bird-CraftJS + análise IA (modo determinístico).
+# Não toca em OUT-WEB-BIRD/ nem em dashboard/: tudo roda em um diretório temporário.
+#
+#   bash tests/smoke-test.sh
+#
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+FIXTURES="$SCRIPT_DIR/fixtures/site"
+PORT="${SMOKE_PORT:-8799}"
+SCOPE="127.0.0.1"
+TMP_DIR="$(mktemp -d)"
+SERVER_PID=""
+FAILURES=0
+
+cleanup() {
+    [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null
+    [[ -n "${STUB_PID:-}" ]] && kill "$STUB_PID" 2>/dev/null
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+fail() { echo "  [FALHA] $*"; FAILURES=$((FAILURES + 1)); }
+ok()   { echo "  [ok] $*"; }
+
+echo "== Bird-CraftJS / análise IA: teste de fumaça =="
+[[ -d "$FIXTURES" ]] || { echo "fixtures ausentes: $FIXTURES"; exit 1; }
+
+python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$FIXTURES" >"$TMP_DIR/server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 40); do
+    curl -fsS -o /dev/null "http://127.0.0.1:$PORT/index.html" 2>/dev/null && break
+    sleep 0.2
+done
+curl -fsS -o /dev/null "http://127.0.0.1:$PORT/index.html" 2>/dev/null || { echo "servidor de fixtures não subiu"; exit 1; }
+
+echo
+echo "-- 1) Bird-CraftJS: análise estática (lista de alvos do escopo local)"
+cat > "$TMP_DIR/targets.txt" <<TARGETS
+http://127.0.0.1:$PORT/index.html
+http://127.0.0.1:$PORT/assets/app.js
+http://127.0.0.1:$PORT/assets/chunk-1.mjs
+http://127.0.0.1:$PORT/assets/style.css
+http://127.0.0.1:$PORT/assets/bundle.map
+http://127.0.0.1:$PORT/data.json
+http://127.0.0.1:$PORT/sitemap.xml
+http://127.0.0.1:$PORT/robots.txt
+http://127.0.0.1:$PORT/assets/logo.png
+TARGETS
+python3 "$ROOT_DIR/tool-bird-craftjs-v2.py" \
+    -f "$TMP_DIR/targets.txt" \
+    --scope-domain "$SCOPE" --include-subdomains --max-assets 40 \
+    --delay 0 --scan-timeout 60 \
+    -o "$TMP_DIR/craft.txt" --json-output "$TMP_DIR/craft.json" >"$TMP_DIR/craft.log" 2>&1
+[[ $? -eq 0 ]] && ok "execução concluída" || fail "a ferramenta retornou erro"
+
+python3 - "$TMP_DIR/craft.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+data = json.load(open(path, encoding="utf-8"))
+failures = []
+
+def check(condition, message):
+    print(("  [ok] " if condition else "  [FALHA] ") + message)
+    if not condition:
+        failures.append(message)
+
+endpoints = data.get("endpoints") or []
+links = data.get("links") or []
+urls = [row["url"] for row in endpoints]
+
+check(bool(endpoints), f"{len(endpoints)} endpoint(s) reconstruído(s)")
+check(not any("{" in url or "}" in url for url in urls), "nenhuma rota com chave pendente '{' ou '}'")
+check(any(not row.get("host") for row in endpoints), "rotas relativas exportadas sem host inventado")
+check(any(row.get("host_source") == "declared-base-relative" for row in endpoints if not row.get("host")),
+      "baseURL relativa declarada aplicada à rota")
+check(any(row.get("kind") == "html-form" for row in endpoints), "formulário HTML convertido em endpoint")
+check(any(row.get("kind") == "openapi-path" for row in endpoints), "OpenAPI expandido em endpoints")
+check(any("-bird-craftjs" not in value and value for value in urls), "inventário de endpoints preenchido")
+check(bool(links), f"{len(links)} rota(s)/link(s) obtidos por scraping estático")
+check(any(host["host"] == "api.example.com" for host in data.get("external_hosts") or []),
+      "host externo da API inventariado sem ser requisitado")
+check(not any("www.sitemaps.org" in (host.get("host") or "") for host in data.get("external_hosts") or []),
+      "namespaces XML descartados")
+check(all("curl" in row for row in endpoints), "curl de teste presente em todos os endpoints")
+check(any("https://HOST" in row["curl"] for row in endpoints if not row.get("host")),
+      "curl de rota relativa usa o marcador HOST")
+stats = data.get("stats", {})
+check(stats.get("json_documents", 0) >= 1 and stats.get("css_documents", 0) >= 1
+      and stats.get("xml_documents", 0) >= 1 and stats.get("text_documents", 0) >= 1,
+      "JSON, XML, CSS e texto analisados além de JS/HTML")
+check(stats.get("input_skipped", 0) >= 1, "imagem ignorada pelo filtro de mídia")
+check(stats.get("noise_suppressed", 0) >= 1, "indicadores de baixo sinal suprimidos")
+sys.exit(1 if failures else 0)
+PY
+[[ $? -eq 0 ]] || FAILURES=$((FAILURES + 1))
+
+echo
+echo "-- 1b) Bird-CraftJS: baseURL com host declarado (escopo example.com)"
+python3 "$ROOT_DIR/tool-bird-craftjs-v2.py" \
+    "$FIXTURES/assets/app.js" --base-url "https://app.example.com/" \
+    --scope-domain example.com --include-subdomains \
+    -o "$TMP_DIR/craft-b.txt" --json-output "$TMP_DIR/craft-b.json" >"$TMP_DIR/craft-b.log" 2>&1
+[[ $? -eq 0 ]] && ok "execução concluída" || fail "a ferramenta retornou erro"
+
+python3 - "$TMP_DIR/craft-b.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+failures = []
+def check(condition, message):
+    print(("  [ok] " if condition else "  [FALHA] ") + message)
+    if not condition:
+        failures.append(message)
+
+endpoints = data.get("endpoints") or []
+hosted = [row for row in endpoints if row.get("host")]
+check(any(row.get("host_source") == "declared-base" for row in hosted), "baseURL absoluta usada como host do endpoint")
+check(all(row["host"].endswith("example.com") for row in hosted), "host atribuído pertence ao escopo autorizado")
+check(any(row.get("host_source") == "source-document" for row in endpoints) is False,
+      "origem do arquivo não foi usada para inventar host")
+check(any(host["host"] == "api.partner.example.net" for host in data.get("external_hosts") or []),
+      "host de terceiro apenas inventariado (não requisitado)")
+sys.exit(1 if failures else 0)
+PY
+[[ $? -eq 0 ]] || FAILURES=$((FAILURES + 1))
+
+echo
+echo "-- 2) Análise IA determinística (--no-llm)"
+OUT="$TMP_DIR/OUT-WEB-BIRD"
+mkdir -p "$OUT/$SCOPE"
+cp "$FIXTURES/index.html"            "$OUT/$SCOPE/$SCOPE-katana-page.html"
+cp "$FIXTURES/assets/app.js"         "$OUT/$SCOPE/$SCOPE-app.js"
+cp "$FIXTURES/assets/style.css"      "$OUT/$SCOPE/$SCOPE-style.css"
+cp "$FIXTURES/data.json"             "$OUT/$SCOPE/$SCOPE-data.json"
+cp "$FIXTURES/robots.txt"            "$OUT/$SCOPE/robots.txt"
+cp "$FIXTURES/sitemap.xml"           "$OUT/$SCOPE/sitemap.xml"
+cp "$TMP_DIR/craft.json"             "$OUT/$SCOPE/$SCOPE-bird-craftjs.json"
+printf '%s\n' "http://127.0.0.1:$PORT/index.html" > "$OUT/$SCOPE/$SCOPE-FULL-URLs"
+
+python3 "$ROOT_DIR/bird-ai-analysis.py" \
+    --out-dir "$OUT" --dashboard-dir "$TMP_DIR/dashboard" \
+    --scope-domain "$SCOPE" --no-llm \
+    --page-limit 5 --fuzz-limit 0 --active-web-limit 0 --bucket-limit 0 \
+    --rdap-limit 0 --sitemap-limit 3 --http-timeout 3 >"$TMP_DIR/ai.log" 2>&1
+[[ $? -eq 0 ]] && ok "execução concluída" || fail "a análise IA retornou erro"
+
+python3 - "$OUT/$SCOPE/$SCOPE-bird-ai-findings.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+failures = []
+
+def check(condition, message):
+    print(("  [ok] " if condition else "  [FALHA] ") + message)
+    if not condition:
+        failures.append(message)
+
+coverage = data.get("coverage") or {}
+endpoints = data.get("api_endpoints") or []
+check(data.get("status") == "ready", "payload publicado como ready")
+check(coverage.get("analysis_complete") is True, "todos os arquivos textuais processados")
+check(coverage.get("llm_enabled") is False, "LLM desativada em modo determinístico")
+check(len(endpoints) > 0, f"{len(endpoints)} endpoint(s) de API no inventário")
+check(any(row.get("host") for row in endpoints), "endpoints com host evidenciado no código")
+check(any(not row.get("host") for row in endpoints), "endpoints relativos mantidos sem host")
+check(all("/" in row.get("route", "") for row in endpoints), "campo route sempre presente")
+check(coverage.get("links_discovered", 0) > 0, "rotas/links estáticos no payload")
+check(coverage.get("external_hosts_discovered", 0) > 0, "hosts externos inventariados")
+check(any(row["url"] == "/api/v1/leads" for row in endpoints), "rota relativa exportada como /api/v1/leads")
+check(not any(row["url"].startswith("https://HOST") for row in endpoints), "nenhum host fabricado no JSON")
+
+deep = (data.get("deep_analysis") or {})
+summary = deep.get("summary") or {}
+files = deep.get("files") or []
+check(summary.get("files", 0) > 0, f"segunda leitura cobriu {summary.get('files', 0)} arquivo(s)")
+kinds = set((summary.get("by_kind") or {}).keys())
+check({"html", "json", "xml", "css"} <= kinds, f"tipos analisados: {', '.join(sorted(kinds))}")
+check(any(item.get("sinks") for item in files), "sinks de cliente classificados por arquivo")
+check(any(item.get("technology") for item in files), "tecnologias identificadas por arquivo")
+check(all("risk_band" in item for item in files), "faixa de risco presente em todos os arquivos")
+check(sorted(summary.get("by_theme") or {}) != [], "temas atribuídos aos arquivos")
+check((data.get("coverage") or {}).get("deep_files_scanned", 0) > 0, "cobertura da leitura profunda registrada")
+sys.exit(1 if failures else 0)
+PY
+[[ $? -eq 0 ]] || FAILURES=$((FAILURES + 1))
+
+echo
+echo "-- 3) parsing-domains.sh: merge de Certificate Transparency"
+STUB_PORT=$((PORT + 1))
+python3 - "$STUB_PORT" <<'PY' &
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlparse, parse_qs
+
+CT = {
+    "example.com": [
+        "example.com", "www.example.com", "api.example.com", "mail.example.com",
+        "www.example.com", "dev.example.com", "*.wild.example.com",
+        "outro-dominio.com", "invalid apex: not an apex (eTLD+1 is example.com)",
+    ],
+}
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        apex = (parse_qs(urlparse(self.path).query).get("apex") or [""])[0]
+        if apex not in CT:
+            body = "invalid apex: not an apex (eTLD+1 is example.com)" if apex.count(".") > 1 else ""
+        else:
+            body = "\n".join(CT[apex])
+        payload = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+    def log_message(self, *_args):
+        pass
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+PY
+STUB_PID=$!
+sleep 0.7
+
+CT_DIR="$TMP_DIR/ct"
+mkdir -p "$CT_DIR/OUT-WEB-BIRD/example.com"
+printf 'www.example.com\napi.example.com\napi.example.com\n' > "$CT_DIR/OUT-WEB-BIRD/example.com/example.com-subfinder"
+echo "sub.example.com" > "$CT_DIR/target.txt"
+(
+    cd "$CT_DIR" || exit 1
+    BIRD_CRT_URL="http://127.0.0.1:$STUB_PORT/search" bash "$ROOT_DIR/parsing-domains.sh"
+) > "$TMP_DIR/ct.log" 2>&1
+CT_STATUS=$?
+kill "$STUB_PID" 2>/dev/null
+[[ $CT_STATUS -eq 0 ]] && ok "execução concluída" || fail "parsing-domains.sh retornou erro"
+cat "$TMP_DIR/ct.log" | sed 's/^/    /'
+
+if [[ -f "$CT_DIR/target-full.txt" ]]; then
+    LIST="$CT_DIR/target-full.txt"
+    grep -qx "api.example.com" "$LIST" && ok "subdomínio da ferramenta presente" || fail "subdomínio local ausente"
+    grep -qx "dev.example.com" "$LIST" && ok "subdomínio do crt.name incorporado" || fail "subdomínio CT ausente"
+    grep -qx "outro-dominio.com" "$LIST" && fail "domínio fora do escopo entrou na lista" || ok "domínio fora do escopo descartado"
+    grep -q '^\*' "$LIST" && fail "wildcard aceito na lista" || ok "wildcard descartado"
+    grep -q "invalid apex" "$LIST" && fail "mensagem de erro virou hostname" || ok "mensagem de erro descartada"
+    [[ $(sort "$LIST" | uniq -d | wc -l | tr -d ' ') -eq 0 ]] && ok "sem duplicidade" || fail "lista com duplicatas"
+    # sub.example.com não é eTLD+1: a consulta deve cair para example.com
+    grep -q "apex example.com" "$TMP_DIR/ct.log" && ok "fallback para o eTLD+1 aplicado" || fail "fallback de apex não aplicado"
+else
+    fail "target-full.txt não foi gerado"
+fi
+
+echo
+if [[ $FAILURES -eq 0 ]]; then
+    echo "== RESULTADO: OK =="
+    exit 0
+fi
+echo "== RESULTADO: $FAILURES verificação(ões) falharam =="
+exit 1
