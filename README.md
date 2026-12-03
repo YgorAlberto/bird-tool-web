@@ -122,6 +122,8 @@ OUT-WEB-BIRD/<target>/
   <target>-FULL-URLs
   <target>-bird-craftjs
   <target>-bird-craftjs.json   (endpoints com rota/host/evidências + links estáticos)
+  <target>-ROUTES              (rotas sem esquema/host, para fuzzing)
+  <target>-ROUTES-FUZZ         (mesmas rotas com :param → FUZZ)
   <target>-bird-final-findings.json
   <target>-bird-ai-findings.json
   <target>-bird-ai-manifest.json
@@ -226,6 +228,14 @@ Limpeza aplicada às rotas:
 - a query é reduzida às chaves (`?page=&limit=`), com valores longos/segredosos vazios;
 - bases soltas (`/api`, `/v1`), assets (`.js`, `.css`, `.png`…) e páginas editoriais
   não viram endpoint;
+- rota composta **só** por `:param` (`/:id`, `/:n`) é descartada: não identifica recurso
+  e é o resíduo típico de código minificado (`client.delete(n)`);
+- lixo de seletor/expressão (`:nth-child(...)`, `(`, `)`, `,`, `http:/` colado) e
+  caminho de pacote (`/@tanstack/store`) são descartados;
+- `${x}` dentro de **query** não vira parâmetro de rota: `?plano=${p}&ciclo=${c}` vira
+  `?plano=&ciclo=` (chave preservada, valor descartado);
+- `http://` e `https://` da mesma rota viram **um** endpoint, com o campo `schemes`
+  listando os dois;
 - e-mail, IPv4, caminhos locais e e-mails de exemplo ficam fora do relatório
   (contados em `stats.noise_suppressed`); use `--include-noise` para vê-los.
 
@@ -289,6 +299,38 @@ Flags novas (todas opcionais, o comportamento padrão continua o do wrapper):
 Entradas de lista de alvos (`.txt`, `.list`, `.urls`, `FULL-URLs`) continuam sendo
 tratadas como lista de URLs; um `.txt` com páginas/JSON de verdade é tratado como
 documento a analisar.
+
+## Rotas para fuzzing
+
+O Bird-CraftJS grava, além dos relatórios, uma lista de rotas **sem esquema e sem
+host** — pronta para wordlist:
+
+```bash
+python3 tool-bird-craftjs-v2.py -f urls.txt \
+  --scope-domain dominio-autorizado.example --include-subdomains \
+  -o output-craftjs.txt --json-output output-craftjs.json \
+  --routes-output rotas.txt --routes-fuzz-output rotas-fuzz.txt
+```
+
+O wrapper já preenche os dois arquivos no fluxo normal:
+
+```text
+OUT-WEB-BIRD/<target>/<target>-ROUTES
+OUT-WEB-BIRD/<target>/<target>-ROUTES-FUZZ
+```
+
+```bash
+# uma rota por linha, já única e ordenada
+/api/v1/orders/:id/items?expand=
+/admin/users?page=
+
+# variante pronta para ffuf/wfuzz (:param trocado por FUZZ)
+ffuf -u https://alvo/FUZZ -w OUT-WEB-BIRD/alvo/alvo-ROUTES-FUZZ -mc all -fc 404
+```
+
+Entram endpoints e rotas/link estáticos do escopo; ficam de fora assets, bases soltas
+(`/api/v1`), rotas que são só `:param` e qualquer ruído de seletor/expressão. O JSON
+também traz as chaves `routes` e `fuzz_routes`.
 
 ## Bird Final Findings
 

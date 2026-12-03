@@ -270,6 +270,7 @@ class Endpoint:
     headers_hint: tuple[str, ...] = ()
     references: tuple[str, ...] = ()
     group: str = ""
+    schemes: set[str] = field(default_factory=set)
 
     def __post_init__(self):
         if not self.sources:
@@ -287,6 +288,8 @@ class Endpoint:
             self.references = (self.source,)
         if not self.group:
             self.group = "api" if (self.host or looks_like_api(self.route)) else "page"
+        if self.host and self.scheme:
+            self.schemes.add(self.scheme)
 
 
 @dataclass
@@ -607,6 +610,11 @@ MIME_LIKE_RE = re.compile(
     r"\s*/\s*[a-z0-9.+\-]+\s*(?:;|$)",
     re.I,
 )
+# Caracteres/trechos que denunciam seletor CSS, expressão JS ou URL colada:
+# nunca fazem parte de uma rota de API.
+JUNK_PATH_RE = re.compile(
+    r"""[(),;\[\]{}<>"'\\]|:\s*nth-|:\s*not\(|:\s*is\(|:\s*where\(|:\s*has\(|https?:/|\s"""
+)
 BARE_BASE_RE = re.compile(
     r"^/(?:api|rest|graphql|gql|rpc|oauth|session|auth|backend|service|services|"
     r"gateway|internal|admin|v\d+)(?:/v\d+)?$",
@@ -672,7 +680,9 @@ def clean_query(query, max_params=8):
             continue
         seen.add(key)
         value = value.split("#", 1)[0]
-        if QUERY_SECRET_RE.search(key) or looks_secretish(value) or re.search(r"[<>{}\"'\\\s]", value):
+        if re.match(r"^[:$]|\$\{|\{\{", value):
+            value = ""
+        elif QUERY_SECRET_RE.search(key) or looks_secretish(value) or re.search(r"[<>{}\"'\\\s]", value):
             value = ""
         elif len(value) > 40:
             value = value[:40]
@@ -686,8 +696,7 @@ def normalize_path(path, allow_root=False):
     """Converte uma expressão já resolvida em rota limpa. Retorna None se inválida."""
     path = normalize_dynamic_segments(path)
     path = path.replace("\\", "/")
-    fragment_cut = path.split("#", 1)[0]
-    path, _, query = fragment_cut.partition("?")
+    path = path.split("#", 1)[0].split("?", 1)[0]
     if not path and allow_root:
         path = "/"
     path = re.sub(r";(?:jsessionid|phpsessid|sid)=[^/?#;]*", "", path, flags=re.I)
@@ -709,10 +718,11 @@ def normalize_path(path, allow_root=False):
         if not allow_root:
             return None
         path = "/"
-    if path.startswith("/."):
+    if path.startswith("/.") or path.startswith("/@"):
         return None
-    query = clean_query(query)
-    return f"{path}?{query}" if query else path
+    if JUNK_PATH_RE.search(path):
+        return None
+    return path
 
 
 def clean_route(value, max_length=1024):
@@ -737,21 +747,23 @@ def clean_route(value, max_length=1024):
     # Valores que parecem MIME/constante e não rota (application/json, text/html...).
     if MIME_LIKE_RE.match(value):
         return None
-    # Normaliza ${expr}, {expr}, {{expr}} e <expr> para :param antes de cortar lixo.
-    value = normalize_dynamic_segments(value)
     # corta em caracteres que denunciam scraping (espaço, aspas, tags)
     value = re.split(r"[\s\"'`<>\\\x00-\x1f]", value)[0]
     if not value:
         return None
     scheme, host, rest = split_absolute(value)
-    path = normalize_path(rest, allow_root=bool(host))
+    # A query é separada ANTES de converter placeholders: ${x} dentro de valor
+    # de query não é parâmetro de rota.
+    path_part, _, query = rest.split("#", 1)[0].partition("?")
+    path = normalize_path(path_part, allow_root=bool(host))
     if path is None:
         return None
+    query = clean_query(query)
     if host:
         if not re.fullmatch(r"[a-z0-9.\-:\[\]]+", host):
             return None
-        return f"{scheme}://{host}{path}"
-    return path
+        return f"{scheme}://{host}{path}" + (f"?{query}" if query else "")
+    return path + (f"?{query}" if query else "")
 
 
 def route_part_of(value):
@@ -783,16 +795,24 @@ def join_route(base_route, route):
 
 
 def resolve_candidate(candidate, document_url=None, declared_base=None, assume_origin=False):
-    """Resolve um candidato preservando a rota e sem inventar host."""
+    """Resolve um candidato preservando a rota e sem inventar host.
+
+    A rota final é validada (nunca sobra '/:param' isolado nem lixo de seletor),
+    e o host só aparece quando o próprio código o revela.
+    """
     route_value = clean_route(candidate)
     if not route_value and declared_base:
         bare = str(candidate or "").strip().strip("\"'`")
-        if re.fullmatch(r"[A-Za-z0-9_.~-]{1,64}", bare):
+        if re.fullmatch(r"[A-Za-z0-9_.~-]{3,64}", bare):
             route_value = clean_route("/" + bare)
     if not route_value:
         return None
     scheme, host, path_part = split_absolute(route_value)
     if host:
+        if not re.fullmatch(r"[a-z0-9.\-:\[\]]+", host):
+            return None
+        if is_dynamic_only(path_part):
+            return None
         return {
             "route": path_part,
             "host": host,
@@ -803,7 +823,15 @@ def resolve_candidate(candidate, document_url=None, declared_base=None, assume_o
     base_value = clean_route(declared_base) if declared_base else None
     if base_value:
         base_scheme, base_host, base_path = split_absolute(base_value)
-        merged = join_route(base_path, path_part)
+        already_rooted = (
+            path_part.startswith("/")
+            and looks_like_api(path_part)
+            and base_path not in {"", "/"}
+            and not (path_part == base_path.rstrip("/") or path_part.startswith(base_path.rstrip("/") + "/"))
+        )
+        merged = path_part if already_rooted else join_route(base_path, path_part)
+        if is_dynamic_only(merged):
+            return None
         if base_host:
             return {
                 "route": merged,
@@ -830,6 +858,8 @@ def resolve_candidate(candidate, document_url=None, declared_base=None, assume_o
                 "host_source": "source-document",
                 "url": f"{active}://{parsed.netloc.lower()}{path_part}",
             }
+    if is_dynamic_only(path_part):
+        return None
     return {"route": path_part, "host": "", "scheme": "", "host_source": "unresolved", "url": path_part}
 
 
@@ -877,11 +907,37 @@ def link_is_worth_it(route):
     segments = [segment for segment in path.split("/") if segment]
     if not segments:
         return False
+    if JUNK_PATH_RE.search(path) or is_dynamic_only(path):
+        return False
     if len(segments) >= 2:
         return True
     if "?" in route or re.search(r":(?:[A-Za-z0-9_]+)", path):
         return True
     return is_interesting_route(path)
+
+
+def is_dynamic_only(route):
+    """'/:id' isolado é ruído: não há segmento literal indicando um recurso."""
+    path = (route or "").split("?", 1)[0]
+    segments = [segment for segment in path.split("/") if segment]
+    return len(segments) == 1 and segments[0].startswith(":")
+
+
+def is_fuzzing_route(route):
+    """Rota útil para wordlist de fuzzing: começa em /, sem asset, sem lixo."""
+    path = (route or "").split("?", 1)[0]
+    if not path.startswith("/") or len(path) > 300 or not is_analyzable_path(path):
+        return False
+    if path == "/" or is_dynamic_only(path) or path.startswith("/@") or JUNK_PATH_RE.search(path):
+        return False
+    if BARE_BASE_RE.match(path.rstrip("/")):
+        return False
+    return True
+
+
+def fuzz_variant(route):
+    """Troca cada :param por FUZZ para uso direto em ffuf/wfuzz."""
+    return re.sub(r":[A-Za-z0-9_]+", "FUZZ", route or "")
 
 
 def literal_is_endpoint(route):
@@ -892,6 +948,8 @@ def literal_is_endpoint(route):
     path = (route or "").split("?", 1)[0]
     segments = [segment for segment in path.split("/") if segment]
     if not segments:
+        return False
+    if not is_analyzable_path(path) or JUNK_PATH_RE.search(path) or is_dynamic_only(path):
         return False
     if BARE_BASE_RE.match(path.rstrip("/")):
         return False
@@ -1472,9 +1530,11 @@ class JavaScriptExtractor:
         if "://" not in content:
             return
         for match in self.ABSOLUTE_URL_PATTERN.finditer(content):
-            value = clean_route(match.group(0))
-            if value:
-                links.append(LinkItem(value, "url-reference", source))
+            resolved = resolve_candidate(match.group(0))
+            if not resolved:
+                continue
+            value = resolved["url"] if resolved["host"] else resolved["route"]
+            links.append(LinkItem(value, "url-reference", source))
 
     def _extract_findings(self, content, source, document_url):
         findings = []
@@ -2175,7 +2235,8 @@ class Scanner:
             if not self._in_scope(f"{endpoint.scheme or 'https'}://{endpoint.host}/"):
                 self._add_link(LinkItem(endpoint.url, "out-of-scope-endpoint", endpoint.source))
                 return
-        key = (endpoint.method, endpoint.url)
+        # A mesma rota em http e https é o mesmo endpoint: um registro, dois esquemas.
+        key = (endpoint.method, endpoint.host, endpoint.route)
         with self.lock:
             existing = self.endpoints.get(key)
             if existing is None:
@@ -2183,6 +2244,10 @@ class Scanner:
                 if not endpoint.host:
                     self.stats["routes_without_host"] += 1
                 return
+            existing.schemes.update(endpoint.schemes)
+            if endpoint.host and endpoint.scheme == "https" and existing.scheme == "http":
+                existing.scheme = "https"
+                existing.url = endpoint.url
             existing.sources.update(endpoint.sources)
             if CONFIDENCE_RANK[endpoint.confidence] > CONFIDENCE_RANK[existing.confidence]:
                 existing.confidence = endpoint.confidence
@@ -2194,19 +2259,27 @@ class Scanner:
             existing.headers_hint = tuple(dict.fromkeys(existing.headers_hint + endpoint.headers_hint))
             existing.references = tuple(dict.fromkeys(existing.references + endpoint.references))
 
+    @staticmethod
+    def _link_key(value):
+        parsed = urlparse(value)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            return urlunparse(("https", parsed.netloc.lower(), parsed.path or "/", "", parsed.query, ""))
+        return value
+
     def _add_link(self, link):
+        key = self._link_key(link.value)
         parsed = urlparse(link.value)
         if parsed.scheme in {"http", "https", "ws", "wss"} and parsed.netloc:
             if parsed.netloc.lower() in EXTRA_HOST_SKIP:
                 return
             link.external = not self._in_scope(link.value)
         with self.lock:
-            if len(self.links) >= self.max_links and link.value not in self.links:
+            if len(self.links) >= self.max_links and key not in self.links:
                 self.stats["links_suppressed"] += 1
                 return
-            existing = self.links.get(link.value)
+            existing = self.links.get(key)
             if existing is None:
-                self.links[link.value] = link
+                self.links[key] = link
                 self.stats["links_found"] += 1
                 if link.external:
                     host = urlparse(link.value).netloc.lower()
@@ -2215,6 +2288,8 @@ class Scanner:
                 return
             existing.sources.update(link.sources)
             existing.external = existing.external or link.external
+            if link.value.startswith("https://") and existing.value.startswith("http://"):
+                existing.value = link.value
             if link.kind not in existing.kind.split("|"):
                 existing.kind = f"{existing.kind}|{link.kind}"
 
@@ -2635,6 +2710,7 @@ def endpoint_to_dict(endpoint, insecure=True, timeout=15):
         "query_params": list(endpoint.query_params),
         "body_fields": list(endpoint.body_fields),
         "headers_hint": list(endpoint.headers_hint),
+        "schemes": sorted(endpoint.schemes) or ([endpoint.scheme] if endpoint.scheme else []),
         "auth_hint": endpoint.auth_hint,
         "sources": sorted(endpoint.sources),
         "references": list(endpoint.references),
@@ -2671,6 +2747,35 @@ def finding_guidance(category):
     if category == "Email":
         return "Confirme se o contato deveria estar público e evite qualquer uso fora da avaliação autorizada."
     return FINDING_GUIDANCE.get(category, "Valide o contexto e o impacto manualmente antes de classificar o achado.")
+
+
+def collect_fuzz_routes(scanner):
+    """Rotas sem esquema/host, prontas para wordlist de fuzzing."""
+    routes = set()
+    for endpoint in scanner.endpoints.values():
+        if is_fuzzing_route(endpoint.route):
+            routes.add(endpoint.route)
+    for link in scanner.links.values():
+        if link.external:
+            continue
+        resolved = resolve_candidate(link.value)
+        if not resolved:
+            continue
+        if is_fuzzing_route(resolved["route"]):
+            routes.add(resolved["route"])
+    return sorted(routes)
+
+
+def write_routes_report(scanner, routes_file, fuzz_file=None):
+    routes = collect_fuzz_routes(scanner)
+    if routes_file:
+        write_private_text(routes_file, "\n".join(routes) + "\n")
+        print(f"{Fore.GREEN}[OK] Rotas para fuzzing ({len(routes)}): {routes_file}")
+    if fuzz_file:
+        variants = sorted({fuzz_variant(route) for route in routes})
+        write_private_text(fuzz_file, "\n".join(variants) + "\n")
+        print(f"{Fore.GREEN}[OK] Variante FUZZ ({len(variants)}): {fuzz_file}")
+    return routes
 
 
 def endpoint_sort_key(endpoint):
@@ -2773,7 +2878,8 @@ def generate_report(scanner, output_file, redact_secrets=False, timeout=15):
                 "",
                 f"[{index}] {endpoint.method} {endpoint.url}",
                 f"    Confiança: {endpoint.confidence} | Origem da detecção: {endpoint.kind}",
-                f"    Host: {endpoint.host} ({HOST_SOURCE_LABEL.get(endpoint.host_source, endpoint.host_source)})",
+                f"    Host: {endpoint.host} ({HOST_SOURCE_LABEL.get(endpoint.host_source, endpoint.host_source)})"
+                f" | Esquemas: {'/'.join(sorted(endpoint.schemes)) or endpoint.scheme or 'n/d'}",
                 f"    Expressão/rota original: {endpoint.raw}",
                 f"    Dinâmico: {'sim' if endpoint.dynamic else 'não'}"
                 f" | Path params: {', '.join(endpoint.path_params) if endpoint.path_params else 'nenhum'}",
@@ -2870,7 +2976,8 @@ def generate_report(scanner, output_file, redact_secrets=False, timeout=15):
     print(f"{Fore.GREEN}[OK] Relatório salvo: {output_file}")
 
 
-def generate_json_report(scanner, output_file, redact_secrets=False, timeout=15):
+def generate_json_report(scanner, output_file, redact_secrets=False, timeout=15, routes=None):
+    routes = routes if routes is not None else collect_fuzz_routes(scanner)
     payload = {
         "tool": "Bird-CraftJS",
         "version": TOOL_VERSION,
@@ -2901,6 +3008,8 @@ def generate_json_report(scanner, output_file, redact_secrets=False, timeout=15)
             finding_to_dict(finding, redact_secrets)
             for finding in scanner.findings.values()
         ],
+        "routes": routes,
+        "fuzz_routes": [fuzz_variant(route) for route in routes],
     }
     write_private_text(output_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     print(f"{Fore.GREEN}[OK] JSON salvo: {output_file}")
@@ -2919,6 +3028,14 @@ def build_parser():
     parser.add_argument("-t", "--threads", type=int, default=10, help="threads simultâneas (padrão: 10)")
     parser.add_argument("-o", "--output", default=DEFAULT_OUTPUT, help=f"relatório TXT (padrão: {DEFAULT_OUTPUT})")
     parser.add_argument("--json-output", help="salva também um relatório JSON estruturado")
+    parser.add_argument(
+        "--routes-output",
+        help="grava a lista de rotas (sem esquema/host, uma por linha) para wordlist de fuzzing",
+    )
+    parser.add_argument(
+        "--routes-fuzz-output",
+        help="grava a mesma lista com :param trocado por FUZZ (pronto para ffuf/wfuzz)",
+    )
     parser.add_argument(
         "--depth", type=int,
         help="profundidade de assets (automática: 0 para listas/JS, 2 para uma página)",
@@ -3049,8 +3166,11 @@ def main(argv=None):
     )
     scanner.run(items)
     generate_report(scanner, args.output, args.redact_secrets, int(args.timeout))
+    routes = write_routes_report(scanner, args.routes_output, args.routes_fuzz_output)
     if args.json_output:
-        generate_json_report(scanner, args.json_output, args.redact_secrets, int(args.timeout))
+        generate_json_report(
+            scanner, args.json_output, args.redact_secrets, int(args.timeout), routes=routes
+        )
     if scanner.stats["processed"] == 0:
         print(f"{Fore.RED}[ERRO] Nenhum documento pôde ser analisado.", file=sys.stderr)
         return 2

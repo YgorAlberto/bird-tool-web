@@ -41,6 +41,7 @@ echo "-- 1) Bird-CraftJS: análise estática (lista de alvos do escopo local)"
 cat > "$TMP_DIR/targets.txt" <<TARGETS
 http://127.0.0.1:$PORT/index.html
 http://127.0.0.1:$PORT/assets/app.js
+http://127.0.0.1:$PORT/assets/minified-chunk.js
 http://127.0.0.1:$PORT/assets/chunk-1.mjs
 http://127.0.0.1:$PORT/assets/style.css
 http://127.0.0.1:$PORT/assets/bundle.map
@@ -53,12 +54,16 @@ python3 "$ROOT_DIR/tool-bird-craftjs-v2.py" \
     -f "$TMP_DIR/targets.txt" \
     --scope-domain "$SCOPE" --include-subdomains --max-assets 40 \
     --delay 0 --scan-timeout 60 \
-    -o "$TMP_DIR/craft.txt" --json-output "$TMP_DIR/craft.json" >"$TMP_DIR/craft.log" 2>&1
+    -o "$TMP_DIR/craft.txt" --json-output "$TMP_DIR/craft.json" \
+    --routes-output "$TMP_DIR/craft-routes.txt" --routes-fuzz-output "$TMP_DIR/craft-fuzz.txt" \
+    >"$TMP_DIR/craft.log" 2>&1
 [[ $? -eq 0 ]] && ok "execução concluída" || fail "a ferramenta retornou erro"
 
-python3 - "$TMP_DIR/craft.json" <<'PY'
+python3 - "$TMP_DIR/craft.json" "$TMP_DIR/craft-routes.txt" "$TMP_DIR/craft-fuzz.txt" <<'PY'
 import json, sys
 path = sys.argv[1]
+routes_file = sys.argv[2]
+fuzz_file = sys.argv[3]
 data = json.load(open(path, encoding="utf-8"))
 failures = []
 
@@ -93,6 +98,32 @@ check(stats.get("json_documents", 0) >= 1 and stats.get("css_documents", 0) >= 1
       "JSON, XML, CSS e texto analisados além de JS/HTML")
 check(stats.get("input_skipped", 0) >= 1, "imagem ignorada pelo filtro de mídia")
 check(stats.get("noise_suppressed", 0) >= 1, "indicadores de baixo sinal suprimidos")
+
+# resíduos de código minificado / seletores / assets não podem aparecer como rota
+all_urls = urls + [row["route"] for row in endpoints] + [row["value"] for row in links]
+check(not any(":nth-" in url or "http:/" in url.replace("http://", "") for url in all_urls),
+      "seletor CSS e URL colada descartados")
+check(not any(url.rstrip("/").split("/")[-1].startswith(":") and url.rstrip("/").count("/") == 1 for url in all_urls),
+      "rota composta apenas por :param descartada")
+check(not any(url.split("?")[0].lower().endswith((".js", ".mjs", ".css")) for url in all_urls if not url.startswith("http")),
+      "assets JS/CSS não entram como rota")
+check(not any("/:createMutableStore" in url or url.endswith("/:n") for url in all_urls),
+      "identificadores minificados não viram rota")
+check(not any("?plano=:" in url or ":mensal" in url for url in all_urls),
+      "placeholder de query não vira parâmetro")
+
+import os
+check(os.path.isfile(routes_file), "lista de rotas gerada")
+check(os.path.isfile(fuzz_file), "lista FUZZ gerada")
+routes = [line.strip() for line in open(routes_file, encoding="utf-8") if line.strip()] if os.path.isfile(routes_file) else []
+fuzz = [line.strip() for line in open(fuzz_file, encoding="utf-8") if line.strip()] if os.path.isfile(fuzz_file) else []
+check(any(route == "/api/v1/reports/:id/export" for route in routes), "rota válida presente na lista")
+check(all(route.startswith("/") and "://" not in route for route in routes), "lista de rotas sem esquema/host")
+check(any("FUZZ" in line for line in fuzz), "variante FUZZ gerada")
+check(any("?range=7d" in route or "?format=csv" in route for route in routes),
+      "query preservada na lista")
+check(not any(route.rstrip("/").count("/") == 2 and route.rstrip("/").rsplit("/", 1)[-1] in {"v1", "v2", "v3", "api"} for route in routes),
+      "base solta (/api/v1) fora da lista")
 sys.exit(1 if failures else 0)
 PY
 [[ $? -eq 0 ]] || FAILURES=$((FAILURES + 1))

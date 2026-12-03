@@ -93,6 +93,9 @@ MIME_LIKE_RE = re.compile(
     r"\s*/\s*[a-z0-9.+\-]+\s*(?:;|$)",
     re.I,
 )
+JUNK_PATH_RE = re.compile(
+    r"""[(),;\[\]{}<>"'\\]|:\s*nth-|:\s*not\(|:\s*is\(|:\s*where\(|:\s*has\(|https?:/|\s"""
+)
 BARE_BASE_RE = re.compile(
     r"^/(?:api|rest|graphql|gql|rpc|oauth|session|auth|backend|service|services|"
     r"gateway|internal|admin|v\d+)(?:/v\d+)?$",
@@ -375,7 +378,9 @@ def normalize_path(path: str, allow_root: bool = False) -> str | None:
         if not allow_root:
             return None
         path = "/"
-    if path.startswith("/."):
+    if path.startswith("/.") or path.startswith("/@"):
+        return None
+    if JUNK_PATH_RE.search(path):
         return None
     query = clean_query(query)
     return f"{path}?{query}" if query else path
@@ -447,6 +452,8 @@ def resolve_candidate(candidate: str, document_url: str | None = None,
         return None
     scheme, host, path_part = split_absolute(route_value)
     if host:
+        if is_dynamic_only(path_part):
+            return None
         return {"route": path_part, "host": host, "scheme": scheme,
                 "host_source": "explicit", "url": f"{scheme}://{host}{path_part}"}
     base_value = clean_route(declared_base) if declared_base else None
@@ -459,6 +466,8 @@ def resolve_candidate(candidate: str, document_url: str | None = None,
             and not (path_part == base_path.rstrip("/") or path_part.startswith(base_path.rstrip("/") + "/"))
         )
         merged = path_part if already_rooted else join_route(base_path, path_part)
+        if is_dynamic_only(merged):
+            return None
         if base_host:
             return {"route": merged, "host": base_host, "scheme": base_scheme,
                     "host_source": "declared-base", "url": f"{base_scheme}://{base_host}{merged}"}
@@ -471,7 +480,16 @@ def resolve_candidate(candidate: str, document_url: str | None = None,
             return {"route": path_part, "host": parsed.netloc.lower(), "scheme": active,
                     "host_source": "source-document",
                     "url": f"{active}://{parsed.netloc.lower()}{path_part}"}
+    if is_dynamic_only(path_part):
+        return None
     return {"route": path_part, "host": "", "scheme": "", "host_source": "unresolved", "url": path_part}
+
+
+def is_dynamic_only(route: str) -> bool:
+    """'/:id' isolado não identifica recurso: é ruído de código minificado."""
+    path = (route or "").split("?", 1)[0]
+    segments = [segment for segment in path.split("/") if segment]
+    return len(segments) == 1 and segments[0].startswith(":")
 
 
 def is_useful_path(route: str) -> bool:
@@ -550,7 +568,7 @@ def add_api_endpoint(
         unknown = None
     else:
         unknown = index.pop(("UNKNOWN", url), None)
-    key = (normalized_method, url)
+    key = (normalized_method, f"{resolved['host']}|{route}") if resolved["host"] else (normalized_method, url)
     row = index.get(key)
     if row is None:
         row = {
@@ -566,6 +584,9 @@ def add_api_endpoint(
             "kind": kind,
         }
         index[key] = row
+    if row.get("host") and resolved["scheme"] == "https" and row.get("scheme") == "http":
+        row["scheme"] = "https"
+        row["url"] = url
     if unknown:
         row["sources"].update(unknown.get("sources", []))
     row["sources"].add(source)
@@ -585,7 +606,7 @@ def add_link(
 ) -> None:
     """Inventário de rotas/links (não testável, apenas evidência estática)."""
     resolved = resolve_candidate(value)
-    if not resolved or not is_useful_path(resolved["route"]):
+    if not resolved or not is_useful_path(resolved["route"]) or is_dynamic_only(resolved["route"]):
         return
     if resolved["host"] and resolved["host"] in EXTRA_HOST_SKIP:
         return
