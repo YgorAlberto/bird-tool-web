@@ -31,6 +31,7 @@ saídas geradas versionadas (ver `.gitignore`).
 | `tool-assetfinder.sh`, `tool-sublist3r.sh`, `tool-subfinder.sh` | descoberta de subdomínios |
 | `tool-urlfinder.sh`, `tool-hakrawler.sh`, `tool-waybackurl.sh`, `tool-gau.sh` | coleta de URLs |
 | `tool-dnsrecon.sh`, `tool-dnsenum.sh`, `tool-fierce.sh` | enumeração DNS |
+| `tool-bird-harvest.sh` + `bird-harvest.py` | baixa respostas, faz mirror (wget) e mini-fuzzing em pasta temporária |
 | `tool-bird-craftjs.sh` + `tool-bird-craftjs-v2.py` | análise estática de rotas/links (motor rota-first) |
 | `tool-bird-final-findings.sh` + `bird-final-findings.py` | checagens HTTP/TLS/headers/métodos |
 | `tool-web-dashboard.sh` | gera o relatório HTML |
@@ -40,7 +41,7 @@ saídas geradas versionadas (ver `.gitignore`).
 | `README.md` | esta documentação |
 
 São gerados em tempo de execução e ficam fora do versionamento: `OUT-WEB-BIRD/`,
-`dashboard/`, `target-full.txt` e `output-craftjs.txt`.
+`dashboard/`, `target-full.txt`, `output-craftjs.txt` e `.harvest/`.
 
 ## Instalação
 
@@ -61,7 +62,8 @@ Descoberta inicial
   → validação dos subdomínios
   → segunda rodada das ferramentas principais
   → Katana novamente
-  → Bird-CraftJS
+  → Coleta (download + mirror + mini-fuzz) em pasta temporária
+  → Bird-CraftJS (sobre o material coletado)
   → Bird Final Findings
   → relatório W-BRID
   → IA opcional em segundo plano
@@ -153,6 +155,14 @@ O título da página e o cabeçalho exibem dinamicamente:
 W-BRID - DOMÍNIO
 ```
 
+### Interação
+
+- clicar na rota/endpoint **copia** para a área de transferência (botão 📋 também);
+- botão **🌐** copia a URL completa montada com o domínio de origem —
+  `/api/register` encontrado em `https://dominio.com/app.js` → `https://dominio.com/api/register`;
+- campo **🚫 Excluir termos** em todas as listas: separado por vírgula, comparação
+  **case-sensitive** (ex.: `wp-json,wp-config`), combinável com a busca.
+
 A ordem dos menus é:
 
 1. Dashboard
@@ -196,7 +206,15 @@ Links longos e referências usam contraste alto e quebra de linha para leitura m
 
 ### Final Findings
 
-Integra no relatório principal os achados HTTP/TLS/headers/métodos gerados pelo `bird-final-findings.py`, agrupando comportamentos importantes sem repetir listas gigantes de URLs.
+Integra os achados HTTP/TLS/headers/métodos do `bird-final-findings.py` **agrupados por
+tema**, com informação direta:
+
+- **Cabeçalhos HTTP** — matriz `domínio × cabeçalhos ausentes` (chips), respondendo
+  “o que falta em cada endpoint”;
+- **TLS e certificado**, **Cookies e sessão**, **Formulários e CSRF/CORS**,
+  **Métodos HTTP**, **Exposição de informação** — uma linha objetiva por achado
+  (título · alvo · severidade · ocorrências), com evidência curta e recomendação
+  colapsada.
 
 ## Política de rotas e hosts (Bird-CraftJS v3.2 / IA v1.4)
 
@@ -236,8 +254,48 @@ Limpeza aplicada às rotas:
   `?plano=&ciclo=` (chave preservada, valor descartado);
 - `http://` e `https://` da mesma rota viram **um** endpoint, com o campo `schemes`
   listando os dois;
+- parâmetro de rota passa por validação de plausibilidade: um léxico de parâmetros
+  conhecidos, a lista de identificadores declarados/importados no próprio arquivo
+  (se `:nome` é uma variável, é código minificado) e a forma do nome (1–2 letras,
+  nomes com `-`, ou > 10 caracteres com 2+ maiúsculas). Assim `/:imageCORSProxy/:bi`
+  e `/:Jtr-/*` não entram, enquanto `/clients/:patientId` e `/api/:localName` entram;
+- URLs completas têm o status HTTP confirmado (reaproveitado do harvest) e aparecem
+  com `status`/`validated`; rotas relativas não são testáveis e ficam sem status;
 - e-mail, IPv4, caminhos locais e e-mails de exemplo ficam fora do relatório
   (contados em `stats.noise_suppressed`); use `--include-noise` para vê-los.
+
+## Coleta: Bird-Harvest
+
+Antes da análise, o `tool-bird-harvest.sh` monta em `OUT-WEB-BIRD/<target>/.harvest/`
+(removida a cada execução) todo o material que será analisado:
+
+```text
+.harvest/
+  responses/   respostas HTTP dos links (com URL de origem no índice)
+  mirror/      espelho do site feito com wget
+  harvest.json índice: url, status, content-type, tamanho, sha256 e arquivo local
+```
+
+A ordem importa: **mini-fuzzing → download → mirror**, para que os caminhos
+descobertos pelo fuzz também sejam baixados e entrem no espelho.
+
+O mini-fuzz testa ~2 400 caminhos focados (swagger/OpenAPI, actuator, painéis,
+CMS — WordPress/Joomla/Drupal/Magento/Shopify/Ghost/Strapi —, `.env`/`.git`/backups,
+APIs versionadas, painéis de observabilidade, rotas em português) contra cada origem
+do escopo e descarta 404 e soft-404 (comparação com o fingerprint de uma URL inexistente).
+Limite de requisições e ajustes:
+
+```bash
+BIRD_FUZZ_LIMIT=2000      # caminhos testados por origem
+BIRD_HARVEST_THREADS=12
+BIRD_HARVEST_MIRROR=0     # desativa o wget
+BIRD_VALIDATE=0           # desativa a validação HTTP dos endpoints
+BIRD_VALIDATE_LIMIT=300
+```
+
+O Bird-CraftJS e a IA leem **apenas** essa pasta: as saídas das ferramentas voltam a
+ser listas de links, e por isso arquivos como `*-katana.json` não aparecem mais como
+achado. As fontes reportadas são a URL de onde o dado veio, não o caminho local.
 
 ## Bird-CraftJS
 
@@ -411,8 +469,9 @@ endpoint foi encontrado. Rotas sem host aparecem como rota (`/api/v1/x`), sem li
 quebrado e sem domínio inventado. O JSON também traz `links` (rotas/links do scraping
 estático) e `external_hosts` (domínios de terceiros citados no código).
 
-O JSON do Bird-CraftJS é importado diretamente (`ingest_craftjs_payload`), preservando
-a política de host do produtor e evitando reprocessar as mesmas strings.
+A IA é **independente** do Bird-CraftJS: não importa o resultado filtrado dele, faz a
+sua própria extração sobre o material coletado (`--input-dir .harvest`) e chega às
+próprias conclusões, com as mesmas regras de higiene de rota mas sem herdar filtros.
 
 Os **relatórios gerados pela própria suíte** (`*-bird-craftjs`, `*-bird-craftjs.json`,
 `*-bird-final-findings.json`, `*-bird-ai-*`, `*-ROUTES`, `*-ROUTES-FUZZ`) não entram na

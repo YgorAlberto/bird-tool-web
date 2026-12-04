@@ -1,6 +1,7 @@
 # Saídas geradas durante a execução (nunca versionar)
 OUT-WEB-BIRD/
 dashboard/
+.harvest/
 target-full.txt
 output-craftjs.txt
 

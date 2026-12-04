@@ -485,6 +485,86 @@ def resolve_candidate(candidate: str, document_url: str | None = None,
     return {"route": path_part, "host": "", "scheme": "", "host_source": "unresolved", "url": path_part}
 
 
+PARAM_LEXICON = {
+    "id", "uuid", "guid", "slug", "key", "code", "hash", "token", "secret", "nonce",
+    "name", "username", "email", "phone", "document", "cpf", "cnpj",
+    "page", "pagesize", "limit", "offset", "size", "count", "index", "cursor",
+    "type", "kind", "status", "state", "stage", "step", "action", "operation", "mode",
+    "lang", "locale", "language", "version", "revision", "format", "encoding",
+    "file", "filename", "path", "url", "uri", "host", "domain", "origin",
+    "query", "q", "s", "search", "term", "keyword", "keywords", "filter", "sort", "order",
+    "start", "end", "from", "to", "date", "time", "year", "month", "day", "since", "until",
+    "after", "before", "range", "period", "interval", "timezone", "tz",
+    "role", "roles", "group", "team", "tenant", "organization", "org", "company",
+    "user", "account", "member", "owner", "author", "customer", "client", "agent",
+    "project", "workspace", "space", "board", "list", "item", "entry", "record",
+    "product", "sku", "category", "collection", "brand", "variant", "attribute",
+    "order", "cart", "checkout", "payment", "invoice", "transaction", "subscription",
+    "plan", "price", "coupon", "discount", "voucher", "promo", "currency",
+    "report", "dashboard", "metric", "chart", "export", "import", "job", "task", "run",
+    "build", "batch", "session", "device", "app", "site", "region", "zone", "node",
+    "cluster", "environment", "env", "channel", "source", "medium", "campaign",
+    "notification", "message", "comment", "post", "article", "page", "media", "asset",
+    "attachment", "image", "video", "document", "folder", "directory",
+    "ticket", "case", "claim", "policy", "contract", "reservation", "booking",
+    "patient", "clinic", "doctor", "student", "course", "class", "lesson", "exam",
+}
+MINIFIED_DENY = {
+    "n", "e", "t", "i", "o", "r", "s", "a", "b", "c", "d", "f", "g", "h", "j", "k",
+    "l", "m", "p", "q", "u", "v", "w", "x", "y", "z", "bi", "tr", "el", "fi", "si",
+    "ti", "ni", "co", "re", "in", "ex", "fn", "cb", "ctx", "req", "res", "cfg", "opt",
+    "obj", "val", "idx", "len", "tmp", "ref", "evt", "err", "doc", "win", "loc",
+}
+SYMBOL_RES = (
+    re.compile(r"\bfunction\s+([A-Za-z_$][\w$]{2,})"),
+    re.compile(r"\bclass\s+([A-Za-z_$][\w$]{2,})"),
+    re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]{2,})\s*="),
+    re.compile(r"\b([A-Za-z_$][\w$]{2,})\s*[:=]\s*(?:async\s*)?(?:function|\()"),
+    re.compile(r"\bimport\s*\{([^}]{1,600})\}", re.I),
+)
+
+
+def collect_symbols(content: str, limit: int = 4000) -> set[str]:
+    """Identificadores declarados/importados: revelam resíduo de minificação."""
+    symbols: set[str] = set()
+    for pattern in SYMBOL_RES:
+        for match in pattern.finditer(content):
+            for piece in re.split(r"[,{}]", match.group(1)):
+                piece = piece.strip()
+                if not piece:
+                    continue
+                for name in (piece.split(":")[0].strip("\"'` "), piece.split(":")[-1].strip("\"'` ")):
+                    if re.fullmatch(r"[A-Za-z_$][\w$]{1,40}", name):
+                        symbols.add(name)
+            if len(symbols) >= limit:
+                return symbols
+    return symbols
+
+
+def is_plausible_param(name: str, symbols: set[str] | tuple = ()) -> bool:
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,39}", name):
+        return False
+    if name in PARAM_LEXICON:
+        return True
+    if name in MINIFIED_DENY or name.lower() in MINIFIED_DENY:
+        return False
+    if symbols and name in symbols:
+        return False
+    if len(name) <= 2:
+        return False
+    if len(name) > 10 and sum(1 for char in name if char.isupper()) >= 2:
+        return False
+    return True
+
+
+def route_params_plausible(route: str, symbols=()) -> bool:
+    path = (route or "").split("?", 1)[0]
+    for segment in path.split("/"):
+        if segment.startswith(":") and not is_plausible_param(segment[1:], symbols):
+            return False
+    return True
+
+
 def is_dynamic_only(route: str) -> bool:
     """'/:id' isolado não identifica recurso: é ruído de código minificado."""
     path = (route or "").split("?", 1)[0]
@@ -535,6 +615,7 @@ def add_api_endpoint(
     forced: bool = False,
     kind: str = "static",
     confidence: str = "medium",
+    symbols: set[str] | tuple = (),
 ) -> dict[str, Any] | None:
     """Registra um endpoint. O host só é preenchido quando o próprio código o revela."""
     resolved = resolve_candidate(raw_url, None, base_url or None, False)
@@ -548,6 +629,8 @@ def add_api_endpoint(
         route = resolved["route"]
     route = route_skeleton(route)
     if route in {"", "/"}:
+        return None
+    if not route_params_plausible(route, symbols):
         return None
     if not forced and not looks_like_api(route):
         return None
@@ -655,9 +738,10 @@ def extract_api_endpoints(
     if not text:
         return
     declared = detect_declared_base(text) if not base_url else base_url
+    symbols = collect_symbols(text)
     for match in URL_RE.finditer(text):
         method = inferred_http_method(text[max(0, match.start() - 100):match.start()])
-        add_api_endpoint(index, match.group(0), method, source, scope, "", forced=False, kind="url-reference")
+        add_api_endpoint(index, match.group(0), method, source, scope, "", forced=False, kind="url-reference", symbols=symbols)
     for match in API_CALL_RE.finditer(text):
         call = match.group("call").lower()
         method = match.group("axios") or match.group("jquery") or ("GET" if call == "fetch" else "UNKNOWN")
@@ -667,10 +751,10 @@ def extract_api_endpoints(
             if configured:
                 method = configured.group(1)
         add_api_endpoint(index, match.group("url"), method or "UNKNOWN", source, scope,
-                         declared, forced=True, kind="request-call")
+                         declared, forced=True, kind="request-call", symbols=symbols)
     for match in XHR_OPEN_RE.finditer(text):
         add_api_endpoint(index, match.group("url"), match.group("method"), source, scope,
-                         declared, forced=True, kind="xml-http-request")
+                         declared, forced=True, kind="xml-http-request", symbols=symbols)
     for match in API_PATH_RE.finditer(text):
         method = inferred_http_method(text[max(0, match.start() - 100):match.start()])
         add_api_endpoint(index, match.group("url"), method, source, scope, declared, kind="api-path")
@@ -827,59 +911,6 @@ def extract_static_links(
     return added
 
 
-def ingest_craftjs_payload(
-    payload: dict[str, Any],
-    source: str,
-    scope: str,
-    index: dict[tuple[str, str], dict[str, Any]],
-    links: dict[str, dict[str, Any]],
-) -> tuple[int, int]:
-    """Importa o JSON do Bird-CraftJS preservando a política de host do produtor."""
-    endpoints_added = 0
-    links_added = 0
-    for item in payload.get("endpoints") or []:
-        if not isinstance(item, dict):
-            continue
-        method = str(item.get("method") or "GET").upper()
-        route = clean_route(str(item.get("route") or item.get("url") or ""))
-        host = str(item.get("host") or "").strip().lower()
-        scheme = str(item.get("scheme") or "https").lower()
-        if not route:
-            continue
-        if host and not in_scope_url(f"{scheme}://{host}/", scope):
-            continue
-        skeleton = route_skeleton(route)
-        url = f"{scheme}://{host}{skeleton}" if host else skeleton
-        key = (method if method in HTTP_METHOD_NAMES else "UNKNOWN", url)
-        row = index.get(key)
-        if row is None:
-            index[key] = {
-                "method": key[0],
-                "url": url,
-                "route": skeleton,
-                "host": host,
-                "scheme": scheme if host else "",
-                "host_source": str(item.get("host_source") or ("explicit" if host else "unresolved")),
-                "parameters": sorted({k for k, _ in parse_qsl(skeleton.split("?", 1)[1] if "?" in skeleton else "", keep_blank_values=True)}),
-                "sources": set(str(value) for value in (item.get("sources") or [source])),
-                "confidence": str(item.get("confidence") or "medium"),
-                "kind": str(item.get("kind") or "craftjs"),
-            }
-            endpoints_added += 1
-        else:
-            row["sources"].update(str(value) for value in (item.get("sources") or []))
-    for item in payload.get("links") or []:
-        if not isinstance(item, dict):
-            continue
-        value = str(item.get("value") or "")
-        if not value:
-            continue
-        add_link(links, value, str(item.get("kind") or "craftjs-link"), source, scope,
-                 external=bool(item.get("external")))
-        links_added += 1
-    return endpoints_added, links_added
-
-
 def serialized_api_endpoints(index: dict[tuple[str, str], dict[str, Any]]) -> list[dict[str, Any]]:
     # Quando a mesma rota aparece com e sem host, mantém a versão com host.
     hosted_routes = {
@@ -888,8 +919,13 @@ def serialized_api_endpoints(index: dict[tuple[str, str], dict[str, Any]]) -> li
         if row.get("host")
     }
     rows = []
-    urls_with_method = {url for (method, url) in index if method != "UNKNOWN"}
-    for (method, url), row in index.items():
+    urls_with_method = {
+        row.get("url") or key
+        for (method, key), row in index.items()
+        if method != "UNKNOWN"
+    }
+    for (method, key), row in index.items():
+        url = row.get("url") or key
         if method == "UNKNOWN" and url in urls_with_method:
             continue
         if not row.get("host") and (method, row.get("route")) in hosted_routes:
@@ -908,6 +944,8 @@ def serialized_api_endpoints(index: dict[tuple[str, str], dict[str, Any]]) -> li
             "parameters": row.get("parameters", []),
             "confidence": row.get("confidence", "medium"),
             "kind": row.get("kind", "static"),
+            "status": int(row.get("status") or 0),
+            "validated": bool(row.get("status")),
             "sources": web_sources or sources,
         })
     return sorted(
@@ -1453,6 +1491,65 @@ DERIVED_OUTPUT_SUFFIXES = (
 
 def is_derived_output(name: str) -> bool:
     return any(name.endswith(suffix) for suffix in DERIVED_OUTPUT_SUFFIXES)
+
+
+def load_harvest_index(path: Path) -> tuple[dict[str, str], dict[str, int]]:
+    """Mapa arquivo local -> URL de origem e URL -> status HTTP, a partir do harvest."""
+    mapping: dict[str, str] = {}
+    status: dict[str, int] = {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return mapping, status
+    base = Path(payload.get("harvest_dir") or path.parent).expanduser()
+    for item in list(payload.get("files") or []) + list(payload.get("mirror_files") or []):
+        file_name, url = item.get("file"), item.get("url")
+        if not file_name or not url:
+            continue
+        absolute = Path(file_name) if Path(file_name).is_absolute() else base / file_name
+        try:
+            mapping[str(absolute.resolve())] = url
+        except OSError:
+            continue
+        if item.get("status"):
+            status.setdefault(url, int(item["status"]))
+    for item in payload.get("entries") or []:
+        if item.get("url") and item.get("status"):
+            status.setdefault(item["url"], int(item["status"]))
+    return mapping, status
+
+
+def validate_endpoint_status(
+    index: dict[tuple[str, str], dict[str, Any]],
+    scope: str,
+    known: dict[str, int],
+    timeout: float,
+    workers: int,
+    limit: int,
+) -> int:
+    """Confirma por HTTP se a URL completa responde (as rotas relativas não são testáveis)."""
+    pending = [row for row in index.values() if row.get("host") and not row.get("status")]
+    for row in pending:
+        if known.get(row["url"]):
+            row["status"] = int(known[row["url"]])
+    pending = [row for row in pending if not row.get("status")]
+    if limit > 0:
+        pending = pending[:limit]
+    if not pending:
+        return 0
+
+    def probe(row: dict[str, Any]) -> None:
+        try:
+            result = request_in_scope(requests.Session(), row["url"], scope, timeout, 64 * 1024)
+            row["status"] = int(result["status"])
+        except Exception:
+            row["status"] = 0
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, 20))) as executor:
+        futures = [executor.submit(probe, row) for row in pending]
+        for future in as_completed(futures):
+            future.result()
+    return sum(1 for row in pending if row.get("status"))
 
 
 def is_text_file(path: Path) -> tuple[bool, str]:
@@ -2535,6 +2632,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-dir", default="OUT-WEB-BIRD")
     parser.add_argument("--dashboard-dir", default="dashboard")
     parser.add_argument("--scope-domain", required=True)
+    parser.add_argument("--input-dir", help="diretório do harvest a analisar (padrão: OUTPUT do alvo)")
+    parser.add_argument("--harvest-index", help="índice JSON do Bird-Harvest (arquivo -> URL de origem)")
+    parser.add_argument("--validate-limit", type=int, default=200, help="máximo de URLs completas validadas por HTTP")
     parser.add_argument("--model", default=os.environ.get("BIRD_AI_MODEL", "deepseek-r1:14b"))
     parser.add_argument("--ollama-url", default=os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434"))
     parser.add_argument("--timeout", type=float, default=180)
@@ -2576,6 +2676,7 @@ def main() -> int:
     out_dir = Path(args.out_dir).resolve()
     dashboard = Path(args.dashboard_dir).resolve()
     scope_dir = out_dir / scope
+    input_root = Path(args.input_dir).resolve() if args.input_dir else None
     scope_dir.mkdir(parents=True, exist_ok=True)
     output = scope_dir / f"{scope}-bird-ai-findings.json"
     manifest_output = scope_dir / f"{scope}-bird-ai-manifest.json"
@@ -2615,28 +2716,50 @@ def main() -> int:
     llm_file_notes: list[dict[str, Any]] = []
 
     candidates = []
-    for target_dir in sorted(out_dir.iterdir() if out_dir.is_dir() else []):
-        if not target_dir.is_dir() or not in_scope_host(target_dir.name, scope):
-            continue
-        hosts.add(target_dir.name.lower().rstrip("."))
-        for path in sorted(target_dir.rglob("*")):
-            if path.is_symlink() or not path.is_file() or path.name.endswith(("-bird-ai-findings.json", "-bird-ai-manifest.json", "-bird-ai.log")):
+    if input_root is not None:
+        if input_root.is_dir():
+            roots = [input_root]
+        else:
+            roots = []
+    else:
+        roots = [
+            target_dir for target_dir in sorted(out_dir.iterdir() if out_dir.is_dir() else [])
+            if target_dir.is_dir() and in_scope_host(target_dir.name, scope)
+        ]
+        for target_dir in roots:
+            hosts.add(target_dir.name.lower().rstrip("."))
+    for root in roots:
+        # Dentro de um harvest, só o material baixado é evidência: o índice,
+        # a lista e o log ficam de fora.
+        subdirs = [root / name for name in ("responses", "mirror") if (root / name).is_dir()]
+        for path in sorted(p for base in (subdirs or [root]) for p in base.rglob("*")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.name.endswith(("-bird-ai-findings.json", "-bird-ai-manifest.json", "-bird-ai.log")):
                 continue
             candidates.append(path)
 
+    harvest_mapping: dict[str, str] = {}
+    harvest_status: dict[str, int] = {}
+    harvest_index_path = Path(args.harvest_index).expanduser() if args.harvest_index else (scope_dir / ".harvest" / "harvest.json")
+    if harvest_index_path.is_file():
+        harvest_mapping, harvest_status = load_harvest_index(harvest_index_path)
+        print(f"[AI] harvest: {len(harvest_mapping)} arquivo(s) mapeado(s) para URL de origem", flush=True)
+
     for index, path in enumerate(candidates, 1):
         allowed, reason = is_text_file(path)
-        entry = {"path": str(path.relative_to(out_dir)), "bytes": path.stat().st_size, "processed": False, "reason": reason, "semantic_candidate": False}
+        try:
+            entry_path = str(path.relative_to(out_dir))
+        except ValueError:
+            entry_path = str(path)
+        entry = {"path": entry_path, "bytes": path.stat().st_size, "processed": False, "reason": reason, "semantic_candidate": False}
+        source_label = harvest_mapping.get(str(path.resolve()), entry_path)
         if is_derived_output(path.name):
+            # Saída da própria suíte: não é evidência (a IA analisa o harvest).
             entry["derived"] = True
-            if path.name.endswith("-bird-craftjs.json"):
-                # Este é importado estruturadamente mais abaixo, mas nunca passa
-                # pela segunda leitura nem por re-extração de texto.
-                entry["reason"] = "importado do Bird-CraftJS (não é evidência)"
-            else:
-                entry["reason"] = "relatório da própria suíte; não é evidência"
-                manifest.append(entry)
-                continue
+            entry["reason"] = "relatório da própria suíte; não é evidência"
+            manifest.append(entry)
+            continue
         manifest.append(entry)
         if not allowed:
             continue
@@ -2658,30 +2781,10 @@ def main() -> int:
         entry["declared_base"] = declared_base
         endpoints_before = len(api_index)
         links_before = len(link_index)
-        craftjs_payload: dict[str, Any] | None = None
-        if path.name.endswith("-bird-craftjs.json"):
-            try:
-                candidate_payload = json.loads(text)
-            except (json.JSONDecodeError, ValueError):
-                candidate_payload = None
-            if isinstance(candidate_payload, dict) and candidate_payload.get("tool") == "Bird-CraftJS":
-                craftjs_payload = candidate_payload
-        if craftjs_payload is not None:
-            # O JSON do Bird-CraftJS já carrega rota, host e links: importa direto
-            # para não reprocessar as mesmas strings como rota literal.
-            imported_endpoints, imported_links = ingest_craftjs_payload(
-                craftjs_payload, entry["path"], scope, api_index, link_index
-            )
-            entry["craftjs_import"] = {"endpoints": imported_endpoints, "links": imported_links}
-            entry["processed"] = True
-            entry["reason"] = ""
-            files_processed += 1
-            bytes_processed += len(raw)
-            print(f"[{index}/{len(candidates)}] {entry['path']} · importado (sem segunda leitura)", flush=True)
-            continue
-        else:
-            extract_api_endpoints(text, entry["path"], scope, declared_base, api_index)
-            extract_static_links(text, entry["path"], scope, kind, link_index, api_index)
+        # Independência total: a IA extrai as rotas do zero, direto do conteúdo
+        # baixado/clonado. Nada vem pronto do Bird-CraftJS.
+        extract_api_endpoints(text, source_label, scope, declared_base, api_index)
+        extract_static_links(text, source_label, scope, kind, link_index, api_index)
         for match in URL_RE.finditer(text):
             url = normalized_url(match.group(0))
             if url and in_scope_url(url, scope):
@@ -2694,7 +2797,7 @@ def main() -> int:
                     fuzz_paths.add(path_value)
         # --- segunda leitura: classifica o arquivo por comportamento e risco ---
         insight = deep_scan_file(
-            entry["path"], text, kind, scope,
+            source_label, text, kind, scope,
             endpoint_count=max(0, len(api_index) - endpoints_before),
             max_chars=args.deep_max_chars,
         )
@@ -2712,7 +2815,7 @@ def main() -> int:
                 priority = 0
             semantic_evidence.append({
                 "priority": priority,
-                "source": entry["path"],
+                "source": source_label,
                 "base_url": declared_base,
                 "excerpt": excerpt,
                 "theme": insight["theme"],
@@ -3039,6 +3142,11 @@ def main() -> int:
 
     status_by_url = validate_finding_urls(findings, status_by_url, scope, args.http_timeout, args.workers)
     findings = deduplicate_findings(filter_relevant_findings(findings, status_by_url))
+    validated = validate_endpoint_status(
+        api_index, scope, harvest_status, args.http_timeout, args.workers, args.validate_limit
+    )
+    if validated:
+        print(f"[AI] {validated} URL(s) completa(s) validada(s) por HTTP", flush=True)
     api_endpoints = serialized_api_endpoints(api_index)
     endpoint_links = serialized_links(link_index)
     deep_summary = build_deep_summary(deep_files, len(api_endpoints), len(endpoint_links))
@@ -3066,6 +3174,8 @@ def main() -> int:
         "js_analyzed": js_analyzed,
         "api_endpoints_discovered": len(api_endpoints),
         "api_endpoints_without_host": endpoints_without_host,
+        "api_endpoints_validated": sum(1 for row in api_endpoints if row.get("validated")),
+        "api_endpoints_404": sum(1 for row in api_endpoints if row.get("status", 0) >= 400),
         "declared_bases_found": declared_bases_found,
         "links_discovered": len(endpoint_links),
         "links_external": sum(1 for row in endpoint_links if row.get("external")),

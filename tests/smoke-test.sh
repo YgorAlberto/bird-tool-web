@@ -158,6 +158,91 @@ PY
 [[ $? -eq 0 ]] || FAILURES=$((FAILURES + 1))
 
 echo
+echo "-- 1c) Bird-Harvest: download + mirror + mini-fuzz (pasta temporária)"
+HARVEST="$TMP_DIR/harvest"
+python3 "$ROOT_DIR/bird-harvest.py" \
+    -f "$TMP_DIR/targets.txt" --scope-domain "$SCOPE" \
+    --harvest-dir "$HARVEST" --json-output "$HARVEST/harvest.json" \
+    --list-output "$HARVEST/LIST" --urls-output "$HARVEST/URLS" \
+    --fuzz-limit 500 --threads 8 --delay 0 --timeout 4 --no-mirror \
+    >"$TMP_DIR/harvest.log" 2>&1
+[[ $? -eq 0 ]] && ok "execução concluída" || fail "bird-harvest.py retornou erro"
+[[ -s "$HARVEST/harvest.json" ]] && ok "índice gerado" || fail "índice ausente"
+
+python3 - "$HARVEST/harvest.json" "$HARVEST/LIST" <<'PYH'
+import json, os, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+lista = sys.argv[2]
+failures = []
+def check(cond, msg):
+    print(("  [ok] " if cond else "  [FALHA] ") + msg)
+    if not cond: failures.append(msg)
+
+stats = data.get("stats", {})
+fuzz = data.get("fuzz") or []
+check(stats.get("fuzz_paths", 0) >= 2000, f"wordlist com {stats.get('fuzz_paths')} caminhos")
+check(len(fuzz) > 0, f"{len(fuzz)} caminho(s) descoberto(s) no mini-fuzz")
+check(any(f["path"] == "/swagger.json" for f in fuzz), "swagger.json encontrado pelo fuzz")
+check(any("admin" in f["path"] for f in fuzz), "painel /admin encontrado pelo fuzz")
+check(len(data.get("files") or []) > 0, f"{len(data.get('files') or [])} arquivo(s) baixado(s)")
+check(all(f["url"].startswith("http") for f in (data.get("files") or [])), "cada arquivo tem URL de origem")
+check(os.path.isfile(lista) and len(open(lista).read().split()) > 0, "lista de arquivos locais gerada")
+check(bool(data.get("origins")), "origens registradas")
+sys.exit(1 if failures else 0)
+PYH
+[[ $? -eq 0 ]] || FAILURES=$((FAILURES + 1))
+
+echo
+echo "-- 1d) Bird-CraftJS e IA sobre o material coletado"
+python3 "$ROOT_DIR/tool-bird-craftjs-v2.py" -f "$HARVEST/LIST" \
+    --harvest-index "$HARVEST/harvest.json" --scope-domain "$SCOPE" --include-subdomains \
+    --base-url "http://127.0.0.1:$PORT/" --max-assets 60 --delay 0 --scan-timeout 60 \
+    -o "$TMP_DIR/craft3.txt" --json-output "$TMP_DIR/craft3.json" \
+    --routes-output "$TMP_DIR/routes3.txt" >"$TMP_DIR/craft3.log" 2>&1
+[[ $? -eq 0 ]] && ok "craft executado sobre o harvest" || fail "craft falhou no harvest"
+
+python3 - "$TMP_DIR/craft3.json" <<'PYC'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+failures = []
+def check(cond, msg):
+    print(("  [ok] " if cond else "  [FALHA] ") + msg)
+    if not cond: failures.append(msg)
+endpoints = data.get("endpoints") or []
+sources = [s for e in endpoints for s in (e.get("sources") or [])]
+check(bool(endpoints), f"{len(endpoints)} endpoint(s) a partir do harvest")
+check(all(s.startswith("http") for s in sources), "fontes são URLs de origem, não caminhos locais")
+check(any(e.get("status") for e in endpoints if e.get("host")), "status HTTP preenchido pelo harvest")
+check(not any("|" in (e.get("url") or "") for e in endpoints), "nenhuma URL com separador interno")
+sys.exit(1 if failures else 0)
+PYC
+[[ $? -eq 0 ]] || FAILURES=$((FAILURES + 1))
+
+mkdir -p "$TMP_DIR/out2/$SCOPE"
+python3 "$ROOT_DIR/bird-ai-analysis.py" --out-dir "$TMP_DIR/out2" --dashboard-dir "$TMP_DIR/dash2" \
+    --scope-domain "$SCOPE" --input-dir "$HARVEST" --harvest-index "$HARVEST/harvest.json" \
+    --no-llm --page-limit 0 --fuzz-limit 0 --active-web-limit 0 --bucket-limit 0 \
+    --rdap-limit 0 --sitemap-limit 0 --http-timeout 2 >"$TMP_DIR/ai2.log" 2>&1
+[[ $? -eq 0 ]] && ok "IA executada sobre o harvest" || fail "IA falhou no harvest"
+
+python3 - "$TMP_DIR/out2/$SCOPE/$SCOPE-bird-ai-findings.json" <<'PYA'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+failures = []
+def check(cond, msg):
+    print(("  [ok] " if cond else "  [FALHA] ") + msg)
+    if not cond: failures.append(msg)
+endpoints = data.get("api_endpoints") or []
+sources = [s for e in endpoints for s in (e.get("sources") or [])]
+check(bool(endpoints), f"{len(endpoints)} endpoint(s) extraídos pela IA")
+check(all(s.startswith("http") for s in sources), "IA usa URL de origem como fonte")
+check(not any("|" in (e.get("url") or "") for e in endpoints), "IA sem separador interno na URL")
+check(not any(e.get("url", "").endswith("/:n") for e in endpoints), "IA não gera rota só com :param")
+sys.exit(1 if failures else 0)
+PYA
+[[ $? -eq 0 ]] || FAILURES=$((FAILURES + 1))
+
+echo
 echo "-- 2) Análise IA determinística (--no-llm)"
 OUT="$TMP_DIR/OUT-WEB-BIRD"
 mkdir -p "$OUT/$SCOPE"

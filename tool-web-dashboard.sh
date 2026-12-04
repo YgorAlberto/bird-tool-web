@@ -505,21 +505,59 @@ EOFCSS
 
 generate_js() {
     cat > "${ASSETS_DIR}/script.js" << 'EOFJS'
+function wbExcludeTermsFrom(el){
+    if(!el||!el.value.trim())return [];
+    return el.value.split(',').map(v=>v.trim()).filter(Boolean);
+}
+function wbExcludeTerms(){return wbExcludeTermsFrom(document.getElementById('excludeInput'));}
+function wbExcluded(text,terms){
+    if(!terms.length)return false;
+    for(const t of terms){if(String(text||'').includes(t))return true;}
+    return false;
+}
+function wbCopy(text){
+    const value=String(text||'');
+    if(!value)return;
+    const done=()=>{
+        let el=document.getElementById('copyToast');
+        if(!el){el=document.createElement('div');el.id='copyToast';el.style.cssText='position:fixed;bottom:18px;right:18px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:.5rem .75rem;font-size:.78rem;z-index:9999;max-width:70vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:0;transition:opacity .2s';document.body.appendChild(el);}
+        el.textContent='copiado: '+value;el.style.opacity='1';clearTimeout(window.__wbToast);window.__wbToast=setTimeout(()=>{el.style.opacity='0';},1600);
+    };
+    if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(value).then(done).catch(()=>wbCopyFallback(value,done));}
+    else{wbCopyFallback(value,done);}
+}
+function wbCopyFallback(value,done){
+    const ta=document.createElement('textarea');ta.value=value;ta.style.position='fixed';ta.style.opacity='0';
+    document.body.appendChild(ta);ta.select();
+    try{document.execCommand('copy');done();}catch(e){}
+    document.body.removeChild(ta);
+}
+function initCopy(){
+    document.addEventListener('click',ev=>{
+        const el=ev.target.closest('[data-copy],[data-copy-url]');
+        if(!el)return;
+        if(el.matches('button[data-copy-url]')&&el.dataset.copyUrl){ev.preventDefault();wbCopy(el.dataset.copyUrl);return;}
+        if(el.dataset.copy){ev.preventDefault();wbCopy(el.dataset.copy);return;}
+    });
+}
 function initFilters(){
     const s=document.getElementById('searchInput'),
           f=document.getElementById('filterStatus'),
+          x=document.getElementById('excludeInput'),
           t=document.querySelector('table tbody');
     if(!t)return;
     const rows=Array.from(t.rows);
     function doFilter(){
         const st=s?s.value.toLowerCase():'';
         const fv=f?f.value:'';
+        const terms=wbExcludeTerms();
         let vis=0;
         rows.forEach(r=>{
-            const txt=r.textContent.toLowerCase();
+            const raw=r.textContent;
+            const txt=raw.toLowerCase();
             const isActive=r.querySelector('.badge-active')!==null;
             const statusMatch=!fv||(fv==='active'&&isActive)||(fv==='inactive'&&!isActive);
-            const show=txt.includes(st)&&statusMatch;
+            const show=txt.includes(st)&&statusMatch&&!wbExcluded(raw,terms);
             r.style.display=show?'':'none';
             if(show)vis++;
         });
@@ -528,7 +566,9 @@ function initFilters(){
     }
     if(s)s.addEventListener('input',doFilter);
     if(f)f.addEventListener('change',doFilter);
+    if(x)x.addEventListener('input',doFilter);
 }
+document.addEventListener('DOMContentLoaded',()=>{initCopy();});
 function exportCSV(){
     const t=document.querySelector('table');if(!t)return;
     let csv=[];
@@ -1055,7 +1095,7 @@ total_count = sum(v['count'] for v in groups.values())
 print(f'<div class=\"container\">')
 print(f'<div class=\"card\"><h2>Bird-CraftJS</h2>')
 print(f'<p>Total: <strong>{total_count}</strong> achados • <strong>{unique_count}</strong> únicos (agrupados por conteúdo)</p></div>')
-print('<div class=\"filter-bar\"><input type=\"text\" id=\"searchInput\" placeholder=\"🔍 Buscar...\"><button class=\"export-btn\" onclick=\"exportCSV()\">📄 CSV</button><button class=\"export-btn\" onclick=\"exportJSON()\">📋 JSON</button></div>')
+print('<div class=\"filter-bar\"><input type=\"text\" id=\"searchInput\" placeholder=\"🔍 Buscar...\"><input type=\"text\" id=\"excludeInput\" placeholder=\"🚫 Excluir termos (vírgula, case-sensitive)\" style=\"border-color:rgba(248,113,113,0.35)\"><button class=\"export-btn\" onclick=\"exportCSV()\">📄 CSV</button><button class=\"export-btn\" onclick=\"exportJSON()\">📋 JSON</button></div>')
 print('<div class=\"table-container craft-wrap\"><table class=\"craft-table\"><thead><tr><th>#</th><th>Título</th><th>Dado</th><th>Qtd</th><th>Fontes</th></tr></thead><tbody>')
 
 modals = []
@@ -1067,9 +1107,20 @@ for idx, ((titulo, dado), info) in enumerate(sorted_groups, 1):
     cnt_class = 'count-1' if cnt == 1 else 'count-multi'
     modal_id = f'modal-{idx}'
 
-    print(f'<tr><td>{idx}</td><td><strong>{t_esc}</strong></td><td class=\"craft-data\"><code style=\"color:#fca5a5\">{d_esc}</code></td>')
+    composed = ''
+    if dado.startswith('/') and urls:
+        try:
+            from urllib.parse import urlparse as _urlparse
+            src = _urlparse(urls[0])
+            if src.scheme in ('http', 'https') and src.netloc:
+                composed = f'https://{src.netloc}{dado}'
+        except Exception:
+            composed = ''
+    d_attr = h.escape(dado, quote=True)
+    composed_btn = f'<button class=\"src-btn\" data-copy-url=\"{h.escape(composed, quote=True)}\" title=\"copiar URL completa\">🌐</button>' if composed else ''
+    print(f'<tr><td>{idx}</td><td><strong>{t_esc}</strong></td><td class=\"craft-data\" data-copy=\"{d_attr}\" title=\"clique para copiar\"><code style=\"color:#fca5a5\">{d_esc}</code></td>')
     print(f'<td><span class=\"count-badge {cnt_class}\">{cnt}×</span></td>')
-    print(f'<td><button class=\"src-btn\" onclick=\"document.getElementById(\\'{modal_id}\\').classList.add(\\'active\\')\">')
+    print(f'<td><button class=\"src-btn\" data-copy=\"{d_attr}\" title=\"copiar rota\">📋</button>{composed_btn}<button class=\"src-btn\" onclick=\"document.getElementById(\\'{modal_id}\\').classList.add(\\'active\\')\">')
     print(f'🔗 {len(urls)} fonte{\"s\" if len(urls)!=1 else \"\"}</button></td></tr>')
 
     # Collect modal HTML to render OUTSIDE the table
@@ -1322,73 +1373,139 @@ EOFHTML
 generate_final_findings_page() {
     cat > "${DASHBOARD_DIR}/final-findings.html" <<EOFHTML
 <!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>${REPORT_TITLE}</title><link rel="stylesheet" href="assets/style.css"></head><body>
+<title>${REPORT_TITLE}</title><link rel="stylesheet" href="assets/style.css">
+<style>
+.final-group{margin:1rem 0}
+.final-group h3{display:flex;align-items:center;gap:.5rem;margin:0 0 .6rem}
+.final-count{font-size:.7rem;color:#64748b;font-weight:400}
+.matrix{width:100%;border-collapse:collapse}
+.matrix th,.matrix td{padding:.45rem .6rem;border-bottom:1px solid rgba(51,65,85,.6);text-align:left;vertical-align:top;font-size:.82rem}
+.matrix th{color:#93c5fd;font-size:.75rem;text-transform:uppercase;letter-spacing:.03em}
+.chip{display:inline-block;padding:.1rem .45rem;margin:.1rem .15rem .1rem 0;border-radius:.35rem;font-size:.72rem;background:rgba(248,113,113,.12);color:#fca5a5;border:1px solid rgba(248,113,113,.25)}
+.mono{font-family:monospace;font-size:.76rem;color:#cbd5e1;overflow-wrap:anywhere}
+.final-line{padding:.35rem 0;border-bottom:1px dashed rgba(51,65,85,.5);font-size:.82rem}
+.final-line:last-child{border-bottom:none}
+.final-line b{color:#e2e8f0}
+</style></head><body>
 $(generate_nav "final")
-<main class="container"><section class="card hero-card"><span class="eyebrow">correlação dinâmica</span><h2>Final Findings</h2><p>Achados consolidados por causa raiz; URLs repetidas aparecem somente como ocorrências.</p></section>
-<div class="filter-bar"><input id="findingSearch" type="search" placeholder="Buscar achado, categoria ou alvo..."><select id="findingSeverity"><option value="">Todas as severidades</option><option value="critical">Crítico</option><option value="high">Alto</option><option value="medium">Médio</option><option value="low">Baixo</option></select></div>
+<main class="container"><section class="card hero-card"><span class="eyebrow">correlação dinâmica</span><h2>Final Findings</h2><p>Achados agrupados por tema, com o que falta em cada endpoint/domínio.</p></section>
+<div class="filter-bar"><input id="findingSearch" type="search" placeholder="Buscar domínio, cabeçalho ou achado..."><input id="excludeInput" type="search" placeholder="Excluir termos (vírgula, case-sensitive)" style="border-color:rgba(248,113,113,0.35)"><select id="findingSeverity"><option value="">Todas as severidades</option><option value="critical">Crítico</option><option value="high">Alto</option><option value="medium">Médio</option><option value="low">Baixo</option></select></div>
 <section id="finalFindingList">
 EOFHTML
-    FINAL_FINDINGS_FILE="$FINAL_FINDINGS_FILE" python3 <<'PYEOF' >> "${DASHBOARD_DIR}/final-findings.html"
-import html, json, os
+    FINAL_FINDINGS_FILE="$FINAL_FINDINGS_FILE" python3 <<'PYFINAL' >> "${DASHBOARD_DIR}/final-findings.html"
+import html, json, os, re
+from collections import OrderedDict
 
-groups = {}
+GROUPS = OrderedDict([
+    ("headers", ("Cabeçalhos HTTP", ("security headers", "cabeçalho", "header"))),
+    ("tls", ("TLS e certificado", ("tls", "ssl", "certificado", "hsts", "redirect"))),
+    ("cookies", ("Cookies e sessão", ("cookie", "sessão", "sessao"))),
+    ("forms", ("Formulários e CSRF/CORS", ("csrf", "cors", "formulário", "formulario"))),
+    ("methods", ("Métodos HTTP", ("método", "metodo"))),
+    ("exposure", ("Exposição de informação", ("information disclosure", "exposição", "exposicao", "arquivo", "sensitive"))),
+])
+
 path = os.environ["FINAL_FINDINGS_FILE"]
 try:
-    lines = open(path, encoding="utf-8", errors="replace")
+    linhas = open(path, encoding="utf-8", errors="replace")
 except OSError:
-    lines = []
-for raw in lines:
+    linhas = []
+merged = {}
+for raw in linhas:
     try:
         item = json.loads(raw)
     except ValueError:
         continue
-    key = item.get("merge_key") or "|".join(str(item.get(name, "")) for name in ("id", "target", "title"))
-    current = groups.setdefault(key, dict(item, urls=[], source_files=[], occurrences=0))
-    current["occurrences"] += int(item.get("occurrences") or 1)
+    key = item.get("merge_key") or "|".join(str(item.get(n, "")) for n in ("id", "target", "title"))
+    atual = merged.setdefault(key, dict(item, urls=[], occurrences=0))
+    atual["occurrences"] += int(item.get("occurrences") or 1)
     for url in item.get("urls") or []:
-        if url not in current["urls"]:
-            current["urls"].append(url)
-    source = item.get("_source_file")
-    if source and source not in current["source_files"]:
-        current["source_files"].append(source)
+        if url not in atual["urls"]:
+            atual["urls"].append(url)
+items = list(merged.values())
+
+
+def group_of(item):
+    cat = str(item.get("category", "")).lower()
+    title = str(item.get("title", "")).lower()
+    for key, (_, needles) in GROUPS.items():
+        if any(n in cat or n in title for n in needles):
+            return key
+    return "other"
+
+
+buckets = {key: [] for key in GROUPS}
+buckets["other"] = []
+for item in items:
+    buckets[group_of(item)].append(item)
 
 rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
-items = sorted(groups.values(), key=lambda row: (rank.get(row.get("severity"), 9), row.get("category", ""), row.get("title", "")))
-if not items:
+for key in buckets:
+    buckets[key].sort(key=lambda row: (rank.get(row.get("severity"), 9), row.get("title", "")))
+
+
+def chips(values):
+    return "".join(f'<span class="chip">{html.escape(v)}</span>' for v in values) or "—"
+
+
+total = len(items)
+resumo = " · ".join(f"{html.escape(GROUPS[k][0])}: <b>{len(buckets[k])}</b>" for k in GROUPS)
+print(f'<div class="card"><h3>Resumo</h3><div class="final-line"><b>{total}</b> achado(s) consolidado(s) · {resumo} · Outros: <b>{len(buckets["other"])}</b></div></div>')
+
+# Matriz de cabeçalhos: o que falta por domínio
+if buckets["headers"]:
+    faltando = {}
+    for item in buckets["headers"]:
+        alvo = str(item.get("target", "?")) or "?"
+        ev = str(item.get("evidence", ""))
+        nomes = re.findall(r"AUSENTE:\s*([^·\n|]+?)\s*(?:\(\d+\)|·|$|\n)", ev)
+        for nome in nomes:
+            nome = re.sub(r"\s+", " ", nome).strip(" .;,")
+            if nome:
+                faltando.setdefault(alvo, set()).add(nome)
+        for match in re.finditer(r"(?:AUSENTE|FALTANDO)[:\s]+([A-Za-z0-9\-]+)", ev):
+            faltando.setdefault(alvo, set()).add(match.group(1))
+    print('<div class="card final-group" data-severity="medium"><h3>Cabeçalhos HTTP <span class="final-count">o que falta por domínio</span></h3>')
+    print('<div class="table-container"><table class="matrix"><thead><tr><th>Domínio</th><th>Cabeçalhos ausentes</th><th>Achados</th></tr></thead><tbody>')
+    for alvo in sorted(faltando):
+        nomes = sorted(faltando[alvo])
+        titulos = sorted({str(i.get("title", "")) for i in buckets["headers"] if str(i.get("target", "")) == alvo})
+        print(f'<tr><td class="mono">{html.escape(alvo)}</td><td>{chips(nomes)}</td><td class="mono">{html.escape("; ".join(titulos))}</td></tr>')
+    print('</tbody></table></div>')
+    if not faltando:
+        for item in buckets["headers"]:
+            print(f'<div class="final-line"><b>{html.escape(str(item.get("title","")))}</b> · {html.escape(str(item.get("target","")))}</div>')
+    print('</div>')
+
+for key in ("tls", "cookies", "forms", "methods", "exposure", "other"):
+    if not buckets[key]:
+        continue
+    label = GROUPS[key][0] if key in GROUPS else "Outros"
+    sev0 = html.escape(str(buckets[key][0].get("severity", "info")))
+    print(f'<div class="card final-group" data-severity="{sev0}"><h3>{label} <span class="final-count">{len(buckets[key])} achado(s)</span></h3>')
+    for item in buckets[key]:
+        titulo = html.escape(str(item.get("title", "Achado")))
+        alvo = html.escape(str(item.get("target", "")))
+        sev = html.escape(str(item.get("severity", "info")))
+        ev = html.escape(str(item.get("evidence", "")).replace("\n", " · ")[:320])
+        rec = html.escape(str(item.get("recommendation", ""))[:400])
+        ocorrencias = max(int(item.get("occurrences") or 1), len(item.get("urls") or []), 1)
+        print(f'<div class="final-line severity-{sev}"><b>{titulo}</b> · <span class="mono">{alvo}</span> · {sev.upper()} · {ocorrencias}×')
+        if ev:
+            print(f'<div class="mono" style="margin-top:.2rem">{ev}</div>')
+        if rec:
+            print(f'<details style="margin-top:.25rem"><summary style="cursor:pointer;color:#93c5fd;font-size:.78rem">Recomendação</summary><p style="font-size:.8rem;margin:.3rem 0 0">{rec}</p></details>')
+        print('</div>')
+    print('</div>')
+
+if total == 0:
     print('<div class="empty-state">Nenhum achado consolidado disponível para o escopo atual.</div>')
-for index, item in enumerate(items, 1):
-    severity = item.get("severity", "info")
-    title = html.escape(str(item.get("title", "Achado")))
-    category = html.escape(str(item.get("category", "Outro")))
-    target = html.escape(str(item.get("target", "")))
-    confidence = html.escape(str(item.get("confidence", "")))
-    description = html.escape(str(item.get("description", "")))
-    impact = html.escape(str(item.get("impact", "")))
-    recommendation = html.escape(str(item.get("recommendation", "")))
-    evidence = html.escape(str(item.get("evidence", "")))
-    urls = item.get("urls", [])
-    occurrences = max(item.get("occurrences", 0), len(urls), 1)
-    search = html.escape(f"{title} {category} {target}".lower(), quote=True)
-    print(f'<article class="card finding-card severity-{severity}" data-severity="{severity}" data-search="{search}">')
-    print(f'<span class="section-number">#{index:03d} · {html.escape(str(item.get("id", "FINDING")))}</span><h3>{title}</h3>')
-    print(f'<div class="finding-meta"><span>{category}</span><span>{severity.upper()}</span><span>confiança {confidence}</span><span>{occurrences} ocorrência(s)</span><span>{target}</span></div>')
-    if description: print(f'<p>{description}</p>')
-    if impact: print(f'<details><summary>Impacto</summary><p>{impact}</p></details>')
-    if recommendation: print(f'<details><summary>Recomendação</summary><p>{recommendation}</p></details>')
-    if evidence: print(f'<details><summary>Evidência representativa</summary><pre class="evidence-block">{evidence}</pre></details>')
-    if urls:
-        print(f'<details><summary>URLs afetadas — exibindo {min(5, len(urls))} de {len(urls)}</summary><div class="evidence-block">')
-        for url in urls[:5]:
-            safe = html.escape(str(url))
-            print(f'<a href="{safe}" target="_blank" rel="noreferrer">{safe}</a><br>')
-        print('</div></details>')
-    print('</article>')
-PYEOF
+PYFINAL
     cat >> "${DASHBOARD_DIR}/final-findings.html" <<'EOFHTML'
 </section></main><script src="assets/script.js"></script><script>
-const fs=document.getElementById('findingSearch'),fv=document.getElementById('findingSeverity'),cards=[...document.querySelectorAll('.finding-card')];
-function filterFindings(){const q=(fs.value||'').toLowerCase(),s=fv.value;cards.forEach(c=>c.hidden=!(c.dataset.search.includes(q)&&(!s||c.dataset.severity===s)))}
-fs.addEventListener('input',filterFindings);fv.addEventListener('change',filterFindings);
+const fs=document.getElementById('findingSearch'),fv=document.getElementById('findingSeverity'),xe=document.getElementById('excludeInput'),groups=[...document.querySelectorAll('.final-group')];
+function filterFindings(){const q=(fs.value||'').toLowerCase(),s=fv.value,terms=wbExcludeTermsFrom(xe);groups.forEach(g=>{const lines=[...g.querySelectorAll('.final-line')];let visible=0;lines.forEach(l=>{const txt=l.textContent,ok=(!q||txt.toLowerCase().includes(q))&&(!s||l.classList.contains('severity-'+s))&&!wbExcluded(txt,terms);l.hidden=!ok;if(ok)visible++;});g.hidden=lines.length>0&&visible===0;});}
+fs.addEventListener('input',filterFindings);fv.addEventListener('change',filterFindings);xe.addEventListener('input',filterFindings);
 </script></body></html>
 EOFHTML
 }
@@ -1408,7 +1525,7 @@ generate_ai_assets() {
     cat > "${DASHBOARD_DIR}/ai-findings.html" <<EOFHTML
 <!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>${REPORT_TITLE}</title><link rel="stylesheet" href="assets/style.css"></head><body>
 $(generate_nav "ai")
-<main class="container"><section class="card hero-card"><span class="eyebrow">análise complementar</span><h2>IA Findings</h2><p>Correlação dos outputs, JavaScript em escopo e validações de conteúdo.</p><div id="aiCoverage" class="scope-meta"></div></section><section id="aiFilesSection" class="card" hidden><span class="eyebrow">segunda leitura · todos os arquivos</span><h3>Leitura profunda por arquivo</h3><div id="aiFilesSummary" class="scope-meta"></div><div class="filter-bar"><input id="aiFilesSearch" type="search" placeholder="Buscar arquivo, tecnologia, tema ou sinal..."><select id="aiFilesRisk"><option value="">Todos os riscos</option><option value="critico">Crítico</option><option value="alto">Alto</option><option value="medio">Médio</option><option value="baixo">Baixo</option><option value="informativo">Informativo</option></select><span id="aiFilesCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Risco</th><th>Arquivo</th><th>Tema</th><th>Endpoints</th><th>Destaques e sinais</th></tr></thead><tbody id="aiFilesBody"></tbody></table></div><div class="filter-bar"><button id="aiFilesPrev" class="export-btn" type="button">Anterior</button><span id="aiFilesPage" class="scope-pill"></span><button id="aiFilesNext" class="export-btn" type="button">Próxima</button></div></section><section id="aiInfraSection" class="card" hidden><span class="eyebrow">infraestrutura detectada</span><h3>WAF, CDN e Cloud</h3><div class="filter-bar"><input id="aiInfraSearch" type="search" placeholder="Buscar host, provedor ou tipo..."><span id="aiInfraCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Host</th><th>Provedor</th><th>Tipo</th><th>Evidência</th></tr></thead><tbody id="aiInfraBody"></tbody></table></div><div class="filter-bar"><button id="aiInfraPrev" class="export-btn" type="button">Anterior</button><span id="aiInfraPage" class="scope-pill"></span><button id="aiInfraNext" class="export-btn" type="button">Próxima</button></div></section><section id="aiTechSection" class="card" hidden><span class="eyebrow">fingerprint validado</span><h3>Tecnologias e versões</h3><div class="filter-bar"><input id="aiTechSearch" type="search" placeholder="Buscar host, tecnologia ou versão..."><span id="aiTechCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Host</th><th>Tecnologia</th><th>Versão</th><th>Encontrado em</th></tr></thead><tbody id="aiTechBody"></tbody></table></div></section><section id="aiApiSection" class="card" hidden><span class="eyebrow">inventário correlacionado</span><h3>Endpoints de API</h3><div class="filter-bar"><input id="aiApiSearch" type="search" placeholder="Buscar método, endpoint ou fonte..."><span id="aiApiCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Método</th><th>Endpoint completo</th><th>Encontrado em</th></tr></thead><tbody id="aiApiBody"></tbody></table></div><div class="filter-bar"><button id="aiApiPrev" class="export-btn" type="button">Anterior</button><span id="aiApiPage" class="scope-pill"></span><button id="aiApiNext" class="export-btn" type="button">Próxima</button></div></section><div class="filter-bar"><input id="aiSearch" type="search" placeholder="Buscar achados da IA..."><select id="aiSeverity"><option value="">Todas as severidades</option><option value="critical">Crítico</option><option value="high">Alto</option><option value="medium">Médio</option><option value="low">Baixo</option><option value="info">Informativo</option></select></div><section id="aiFindingList"><div class="empty-state">A análise ainda está em processamento. Atualize a página em alguns instantes.</div></section></main>
+<main class="container"><section class="card hero-card"><span class="eyebrow">análise complementar</span><h2>IA Findings</h2><p>Correlação dos outputs, JavaScript em escopo e validações de conteúdo.</p><div id="aiCoverage" class="scope-meta"></div></section><section id="aiFilesSection" class="card" hidden><span class="eyebrow">segunda leitura · todos os arquivos</span><h3>Leitura profunda por arquivo</h3><div id="aiFilesSummary" class="scope-meta"></div><div class="filter-bar"><input id="aiFilesSearch" type="search" placeholder="Buscar arquivo, tecnologia, tema ou sinal..."><select id="aiFilesRisk"><option value="">Todos os riscos</option><option value="critico">Crítico</option><option value="alto">Alto</option><option value="medio">Médio</option><option value="baixo">Baixo</option><option value="informativo">Informativo</option></select><span id="aiFilesCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Risco</th><th>Arquivo</th><th>Tema</th><th>Endpoints</th><th>Destaques e sinais</th></tr></thead><tbody id="aiFilesBody"></tbody></table></div><div class="filter-bar"><button id="aiFilesPrev" class="export-btn" type="button">Anterior</button><span id="aiFilesPage" class="scope-pill"></span><button id="aiFilesNext" class="export-btn" type="button">Próxima</button></div></section><section id="aiInfraSection" class="card" hidden><span class="eyebrow">infraestrutura detectada</span><h3>WAF, CDN e Cloud</h3><div class="filter-bar"><input id="aiInfraSearch" type="search" placeholder="Buscar host, provedor ou tipo..."><span id="aiInfraCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Host</th><th>Provedor</th><th>Tipo</th><th>Evidência</th></tr></thead><tbody id="aiInfraBody"></tbody></table></div><div class="filter-bar"><button id="aiInfraPrev" class="export-btn" type="button">Anterior</button><span id="aiInfraPage" class="scope-pill"></span><button id="aiInfraNext" class="export-btn" type="button">Próxima</button></div></section><section id="aiTechSection" class="card" hidden><span class="eyebrow">fingerprint validado</span><h3>Tecnologias e versões</h3><div class="filter-bar"><input id="aiTechSearch" type="search" placeholder="Buscar host, tecnologia ou versão..."><span id="aiTechCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Host</th><th>Tecnologia</th><th>Versão</th><th>Encontrado em</th></tr></thead><tbody id="aiTechBody"></tbody></table></div></section><section id="aiApiSection" class="card" hidden><span class="eyebrow">inventário correlacionado</span><h3>Endpoints de API</h3><div class="filter-bar"><input id="aiApiSearch" type="search" placeholder="Buscar método, endpoint ou fonte..."><input id="aiApiExclude" type="search" placeholder="Excluir termos (vírgula, case-sensitive)" style="border-color:rgba(248,113,113,0.35)"><span id="aiApiCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Método</th><th>Endpoint completo</th><th>Encontrado em</th></tr></thead><tbody id="aiApiBody"></tbody></table></div><div class="filter-bar"><button id="aiApiPrev" class="export-btn" type="button">Anterior</button><span id="aiApiPage" class="scope-pill"></span><button id="aiApiNext" class="export-btn" type="button">Próxima</button></div></section><div class="filter-bar"><input id="aiSearch" type="search" placeholder="Buscar achados da IA..."><input id="aiExclude" type="search" placeholder="Excluir termos (vírgula, case-sensitive)" style="border-color:rgba(248,113,113,0.35)"><select id="aiSeverity"><option value="">Todas as severidades</option><option value="critical">Crítico</option><option value="high">Alto</option><option value="medium">Médio</option><option value="low">Baixo</option><option value="info">Informativo</option></select></div><section id="aiFindingList"><div class="empty-state">A análise ainda está em processamento. Atualize a página em alguns instantes.</div></section></main>
 EOFHTML
     cat >> "${DASHBOARD_DIR}/ai-findings.html" <<'EOFHTML'
 <script src="assets/ai-data.js"></script><script src="assets/script.js"></script><script>
@@ -1437,14 +1554,17 @@ if(data.status==='ready'){
   function renderTech(){const q=(techSearch.value||'').toLowerCase(),filtered=tech.filter(item=>`${item.host||''} ${item.name||''} ${item.version||''} ${(item.sources||[]).join(' ')}`.toLowerCase().includes(q));techBody.innerHTML=filtered.slice(0,200).map(item=>`<tr><td><code>${esc(item.host)}</code></td><td>${esc(item.name)}</td><td>${esc(item.version||'não exposta')}</td><td>${sourceDetails(item.sources)}</td></tr>`).join('')||'<tr><td colspan="4">Nenhuma tecnologia corresponde ao filtro.</td></tr>';techCount.textContent=`${filtered.length.toLocaleString()} tecnologia(s)${filtered.length>200?' · primeiras 200 exibidas':''}`}
   if(tech.length){techSection.hidden=false;renderTech();techSearch.addEventListener('input',renderTech)}
   const endpoints=Array.isArray(data.api_endpoints)?data.api_endpoints:[],apiSection=document.getElementById('aiApiSection'),apiBody=document.getElementById('aiApiBody'),apiSearch=document.getElementById('aiApiSearch'),apiCount=document.getElementById('aiApiCount'),apiPage=document.getElementById('aiApiPage');let apiCurrent=1;const apiPageSize=50;
-  function apiTarget(item){const u=String(item.url||'');if(/^https?:\/\//i.test(u))return `<a class="api-endpoint-link" href="${esc(u)}" target="_blank" rel="noreferrer">${esc(u)}</a>`;const hint=(item.host_source&&item.host_source!=='explicit')?'<br><small style="color:#94a3b8">rota relativa · host não determinado no código</small>':'';return `<code>${esc(u)}</code>${item.kind?` <small style="color:#64748b">[${esc(String(item.kind))}]</small>`:''}${hint}`}
-  function renderAPI(){const q=(apiSearch.value||'').toLowerCase(),filtered=endpoints.filter(item=>`${item.method||''} ${item.url||''} ${item.route||''} ${item.host||''} ${(item.sources||[]).join(' ')}`.toLowerCase().includes(q)),pages=Math.max(1,Math.ceil(filtered.length/apiPageSize));apiCurrent=Math.min(apiCurrent,pages);const start=(apiCurrent-1)*apiPageSize;apiBody.innerHTML=filtered.slice(start,start+apiPageSize).map(item=>`<tr><td><code>${esc(item.method||'UNKNOWN')}</code></td><td style="overflow-wrap:anywhere">${apiTarget(item)}</td><td>${sourceDetails(item.sources)}</td></tr>`).join('')||'<tr><td colspan="3">Nenhum endpoint corresponde ao filtro.</td></tr>';apiCount.textContent=`${filtered.length.toLocaleString()} endpoint(s)`;apiPage.textContent=`Página ${apiCurrent} de ${pages}`;document.getElementById('aiApiPrev').disabled=apiCurrent<=1;document.getElementById('aiApiNext').disabled=apiCurrent>=pages}
-  if(endpoints.length){apiSection.hidden=false;renderAPI();apiSearch.addEventListener('input',()=>{apiCurrent=1;renderAPI()});document.getElementById('aiApiPrev').addEventListener('click',()=>{apiCurrent--;renderAPI()});document.getElementById('aiApiNext').addEventListener('click',()=>{apiCurrent++;renderAPI()})}
+  function srcHost(item){const src=(item.sources||[])[0]||'';const m=String(src).match(/^https?:\/\/([^/?#]+)/i);return m?m[1]:''}
+  function composedUrl(item){const u=String(item.url||'');if(/^https?:\/\//i.test(u))return u;const host=srcHost(item);const route=String(item.route||u||'');if(!host||!route.startsWith('/'))return '';return `https://${host}${route}`}
+  function copyButtons(item){const u=String(item.url||'');const composed=composedUrl(item);const clip=`<button class="src-btn" data-copy="${esc(u)}" title="copiar rota">📋</button>`;const full=(composed&&composed!==u)?`<button class="src-btn" data-copy-url="${esc(composed)}" title="copiar URL completa (${esc(composed)})">🌐</button>`:'';return `<span style="white-space:nowrap">${clip}${full}</span>`}
+  function apiTarget(item){const u=String(item.url||'');const status=Number(item.status||0);const badge=status?(status<400?`<small style="color:#4ade80">HTTP ${status}</small>`:`<small style="color:#f87171">HTTP ${status}</small>`):(item.host?'<small style="color:#64748b">não testado</small>':'<small style="color:#94a3b8">rota relativa</small>');const hint=(item.host_source&&item.host_source!=='explicit')?'<br><small style="color:#94a3b8">host não determinado no código</small>':'';if(/^https?:\/\//i.test(u))return `<a class="api-endpoint-link" href="${esc(u)}" target="_blank" rel="noreferrer">${esc(u)}</a> ${badge} ${copyButtons(item)}`;return `<code>${esc(u)}</code> ${badge} ${copyButtons(item)}${item.kind?` <small style="color:#64748b">[${esc(String(item.kind))}]</small>`:''}${hint}`}
+  function renderAPI(){const q=(apiSearch.value||'').toLowerCase(),terms=wbExcludeTermsFrom(document.getElementById('aiApiExclude')),filtered=endpoints.filter(item=>{const hay=`${item.method||''} ${item.url||''} ${item.route||''} ${item.host||''} ${(item.sources||[]).join(' ')}`;return hay.toLowerCase().includes(q)&&!wbExcluded(hay,terms)}),pages=Math.max(1,Math.ceil(filtered.length/apiPageSize));apiCurrent=Math.min(apiCurrent,pages);const start=(apiCurrent-1)*apiPageSize;apiBody.innerHTML=filtered.slice(start,start+apiPageSize).map(item=>`<tr><td><code>${esc(item.method||'UNKNOWN')}</code></td><td style="overflow-wrap:anywhere">${apiTarget(item)}</td><td>${sourceDetails(item.sources)}</td></tr>`).join('')||'<tr><td colspan="3">Nenhum endpoint corresponde ao filtro.</td></tr>';apiCount.textContent=`${filtered.length.toLocaleString()} endpoint(s)`;apiPage.textContent=`Página ${apiCurrent} de ${pages}`;document.getElementById('aiApiPrev').disabled=apiCurrent<=1;document.getElementById('aiApiNext').disabled=apiCurrent>=pages}
+  if(endpoints.length){apiSection.hidden=false;renderAPI();apiSearch.addEventListener('input',()=>{apiCurrent=1;renderAPI()});document.getElementById('aiApiExclude').addEventListener('input',()=>{apiCurrent=1;renderAPI()});document.getElementById('aiApiPrev').addEventListener('click',()=>{apiCurrent--;renderAPI()});document.getElementById('aiApiNext').addEventListener('click',()=>{apiCurrent++;renderAPI()})}
   const findings=Array.isArray(data.findings)?data.findings:[];
   list.innerHTML=findings.length?'':'<div class="empty-state">A IA não produziu achados adicionais confirmáveis.</div>';
   findings.forEach((f,i)=>{const urls=(f.urls||[]).slice(0,5),sources=f.sources||[],article=document.createElement('article');article.className=`card finding-card severity-${esc(f.severity||'info')}`;article.dataset.severity=f.severity||'info';article.dataset.search=`${f.title||''} ${f.category||''} ${f.target||''}`.toLowerCase();article.innerHTML=`<span class="section-number">#${String(i+1).padStart(3,'0')} · IA</span><h3>${esc(f.title||'Achado complementar')}</h3><div class="finding-meta"><span>${esc(f.category||'Correlação')}</span><span>${esc((f.severity||'info').toUpperCase())}</span><span>confiança ${esc(f.confidence||'média')}</span><span>${esc(f.target||'')}</span></div><p>${esc(f.description||'')}</p>${f.evidence?`<details><summary>Evidência</summary><pre class="evidence-block">${esc(f.evidence)}</pre></details>`:''}${f.recommendation?`<details><summary>Recomendação</summary><p>${esc(f.recommendation)}</p></details>`:''}${sources.length?sourceDetails(sources):''}${urls.length?`<details><summary>URLs representativas</summary><div class="evidence-block">${urls.map(u=>`<a href="${esc(u)}" target="_blank" rel="noreferrer">${esc(u)}</a>`).join('<br>')}</div></details>`:''}`;list.appendChild(article)});
 } else if(data.status==='error'){list.innerHTML=`<div class="empty-state">A análise falhou: ${esc(data.error||'erro não informado')}</div>`}
-const s=document.getElementById('aiSearch'),v=document.getElementById('aiSeverity');function filterAI(){const q=(s.value||'').toLowerCase();document.querySelectorAll('#aiFindingList .finding-card').forEach(c=>c.hidden=!(c.dataset.search.includes(q)&&(!v.value||c.dataset.severity===v.value)))}s.addEventListener('input',filterAI);v.addEventListener('change',filterAI);
+const s=document.getElementById('aiSearch'),v=document.getElementById('aiSeverity'),xe=document.getElementById('aiExclude');function filterAI(){const q=(s.value||'').toLowerCase(),terms=wbExcludeTermsFrom(xe);document.querySelectorAll('#aiFindingList .finding-card').forEach(c=>c.hidden=!(c.dataset.search.includes(q)&&(!v.value||c.dataset.severity===v.value)&&!wbExcluded(c.dataset.search,terms)))}s.addEventListener('input',filterAI);v.addEventListener('change',filterAI);xe.addEventListener('input',filterAI);
 </script></body></html>
 EOFHTML
 }

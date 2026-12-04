@@ -1,1 +1,28 @@
-for target in $(cat target.txt);do jq -r '.request.endpoint // empty' OUT-WEB-BIRD/$target/$target-katana.json > OUT-WEB-BIRD/$target/$target-URL-katana && : > OUT-WEB-BIRD/$target/$target-FULL-URLs && cat OUT-WEB-BIRD/$target/$target-URL* >> OUT-WEB-BIRD/$target/$target-FULL-URLs && sort -u OUT-WEB-BIRD/$target/$target-FULL-URLs -o OUT-WEB-BIRD/$target/$target-FULL-URLs && python3 tool-bird-craftjs-v2.py -f OUT-WEB-BIRD/$target/$target-FULL-URLs -o OUT-WEB-BIRD/$target/$target-bird-craftjs --json-output OUT-WEB-BIRD/$target/$target-bird-craftjs.json --routes-output OUT-WEB-BIRD/$target/$target-ROUTES --routes-fuzz-output OUT-WEB-BIRD/$target/$target-ROUTES-FUZZ --scope-domain "${BIRD_SCOPE_DOMAIN:-$target}" --include-subdomains;done
+#!/bin/bash
+# Bird-CraftJS: análise estática. Prefere o material do Bird-Harvest (arquivos
+# baixados/clonados com a URL de origem); sem harvest, cai para a lista de URLs.
+for target in $(cat target.txt); do
+    [[ -z "$target" ]] && continue
+    dir="OUT-WEB-BIRD/$target"
+    mkdir -p "$dir"
+    jq -r '.request.endpoint // empty' "$dir/$target-katana.json" > "$dir/$target-URL-katana" 2>/dev/null
+    : > "$dir/$target-FULL-URLs"
+    cat "$dir/$target"-URL* >> "$dir/$target-FULL-URLs" 2>/dev/null
+    sort -u "$dir/$target-FULL-URLs" -o "$dir/$target-FULL-URLs"
+
+    input="$dir/$target-HARVEST-LIST"
+    [[ -s "$input" ]] || input="$dir/$target-FULL-URLs"
+
+    args=(-f "$input"
+          -o "$dir/$target-bird-craftjs"
+          --json-output "$dir/$target-bird-craftjs.json"
+          --routes-output "$dir/$target-ROUTES"
+          --routes-fuzz-output "$dir/$target-ROUTES-FUZZ"
+          --scope-domain "${BIRD_SCOPE_DOMAIN:-$target}"
+          --include-subdomains
+          --validate-limit "${BIRD_VALIDATE_LIMIT:-300}")
+    [[ -s "$dir/$target-harvest.json" ]] && args+=(--harvest-index "$dir/$target-harvest.json")
+    [[ -s "$dir/$target-HARVEST-LIST" ]] && args+=(--base-url "https://$target/")
+    [[ "${BIRD_VALIDATE:-1}" == "1" ]] && args+=(--validate-endpoints)
+    python3 tool-bird-craftjs-v2.py "${args[@]}"
+done

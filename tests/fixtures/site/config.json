@@ -1,0 +1,1 @@
+{"app":"fixture","feature_flags":{"beta":true,"pricing_page":false},"api":{"base":"/api/v7","timeout":30},"debug":false}

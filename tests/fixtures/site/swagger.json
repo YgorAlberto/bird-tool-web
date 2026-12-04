@@ -1,0 +1,1 @@
+{"openapi":"3.0.1","info":{"title":"Fixture API","version":"1.0"},"paths":{"/api/v6/pets":{"get":{"operationId":"listPets"},"post":{}},"/api/v6/pets/{petId}":{"get":{},"delete":{}}},"servers":[{"url":"/api/v6"}]}
