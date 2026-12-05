@@ -149,7 +149,9 @@ INTEREST_MARKERS = (
 )
 EDITORIAL_PATH_MARKERS = ("/blog/", "/news/", "/noticias/", "/article/", "/articles/", "/post/", "/posts/", "/category/", "/tag/")
 API_CALL_RE = re.compile(
-    r"(?P<call>fetch|axios\.(?P<axios>get|post|put|patch|delete|head|options)|\$\.(?P<jquery>get|post)|open)"
+    r"(?P<call>(?:fetch|axios\.(?P<axios>get|post|put|patch|delete|head|options)|"
+    r"\$\.(?P<jquery>get|post)|open|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\."
+    r"(?P<generic>get|post|put|patch|delete|head|options)))"
     r"\s*\(\s*[\"'`](?P<url>https?://[^\"'`\s]+|/[^\"'`\s]+|\.\.?/[^\"'`\s]+)",
     re.I,
 )
@@ -744,7 +746,12 @@ def extract_api_endpoints(
         add_api_endpoint(index, match.group(0), method, source, scope, "", forced=False, kind="url-reference", symbols=symbols)
     for match in API_CALL_RE.finditer(text):
         call = match.group("call").lower()
-        method = match.group("axios") or match.group("jquery") or ("GET" if call == "fetch" else "UNKNOWN")
+        method = (
+            match.groupdict().get("axios")
+            or match.groupdict().get("jquery")
+            or match.groupdict().get("generic")
+            or ("GET" if call == "fetch" else "UNKNOWN")
+        )
         if call == "fetch":
             call_tail = text[match.end():match.end() + 300].split(")", 1)[0]
             configured = re.search(r"(?i)\bmethod\s*:\s*[\"'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[\"']", call_tail)
@@ -912,6 +919,7 @@ def extract_static_links(
 
 
 def serialized_api_endpoints(index: dict[tuple[str, str], dict[str, Any]]) -> list[dict[str, Any]]:
+    """Inventário final: só URL completa que responde (rotas relativas não são testáveis)."""
     # Quando a mesma rota aparece com e sem host, mantém a versão com host.
     hosted_routes = {
         (row["method"], row["route"])
@@ -929,6 +937,10 @@ def serialized_api_endpoints(index: dict[tuple[str, str], dict[str, Any]]) -> li
         if method == "UNKNOWN" and url in urls_with_method:
             continue
         if not row.get("host") and (method, row.get("route")) in hosted_routes:
+            continue
+        status = int(row.get("status") or 0)
+        if row.get("host") and status >= 400:
+            # URL completa que não entrega dado (404/erro) não é endpoint válido
             continue
         sources = sorted(
             row.get("sources", []),
@@ -1365,6 +1377,30 @@ def build_deep_summary(files: list[dict[str, Any]], endpoints: int, links: int) 
             signals["external_hosts"] += 1
         if item.get("source_map_sources"):
             signals["source_maps"] += 1
+    def host_of(path_label):
+        text = str(path_label or "")
+        if text.startswith(("http://", "https://")):
+            return (urlparse(text).hostname or "?").lower()
+        first = text.split("/", 1)[0]
+        return first.lower() if "." in first else "?"
+
+    by_host: dict[str, dict[str, Any]] = defaultdict(lambda: {
+        "files": 0, "endpoints": 0, "risco_max": 0, "kind": Counter(),
+        "tecnologias": Counter(), "sinais": Counter(), "segredos": 0,
+    })
+    for item in files:
+        bucket = by_host[host_of(item.get("path"))]
+        bucket["files"] += 1
+        bucket["endpoints"] += int(item.get("endpoints") or 0)
+        bucket["risco_max"] = max(bucket["risco_max"], int(item.get("risk") or 0))
+        bucket["kind"][item.get("kind", "?")] += 1
+        for name in item.get("technology", {}):
+            bucket["tecnologias"][name] += 1
+        for label, count in list(item.get("sinks", {}).items()) + list(item.get("auth", {}).items()):
+            bucket["sinais"][label] += int(count)
+        if item.get("secrets"):
+            bucket["segredos"] += len(item["secrets"])
+
     ranked = sorted(files, key=lambda item: (-item["risk"], -item["endpoints"], item["path"]))
     return {
         "files": len(files),
@@ -1381,6 +1417,18 @@ def build_deep_summary(files: list[dict[str, Any]], endpoints: int, links: int) 
             for item in ranked[:10]
         ],
         "average_risk": round(sum(item["risk"] for item in files) / len(files), 1) if files else 0,
+        "by_host": {
+            host: {
+                "files": data["files"],
+                "endpoints": data["endpoints"],
+                "risk": data["risco_max"],
+                "kinds": dict(data["kind"].most_common()),
+                "technologies": dict(data["tecnologias"].most_common(8)),
+                "signals": dict(data["sinais"].most_common(8)),
+                "secrets": data["segredos"],
+            }
+            for host, data in sorted(by_host.items())
+        },
     }
 
 
@@ -1486,6 +1534,10 @@ DERIVED_OUTPUT_SUFFIXES = (
     "-bird-ai.log",
     "-ROUTES",
     "-ROUTES-FUZZ",
+    "-harvest.json",
+    "-HARVEST-LIST",
+    "-HARVEST-URLS",
+    "-FUZZ-HITS",
 )
 
 
@@ -2716,11 +2768,25 @@ def main() -> int:
     llm_file_notes: list[dict[str, Any]] = []
 
     candidates = []
-    if input_root is not None:
-        if input_root.is_dir():
-            roots = [input_root]
-        else:
+    if input_root is not None and input_root.is_dir():
+        # --input-dir aceita um harvest isolado OU a raiz OUT-WEB-BIRD: no segundo
+        # caso entram os harvests de todos os subdomínios do escopo.
+        scope_dirs = [
+            child for child in sorted(input_root.iterdir())
+            if child.is_dir() and in_scope_host(child.name, scope)
+        ] if any(child.is_dir() and in_scope_host(child.name, scope) for child in input_root.iterdir()) else []
+        if scope_dirs:
             roots = []
+            for target_dir in scope_dirs:
+                hosts.add(target_dir.name.lower().rstrip("."))
+                harvest = target_dir / ".harvest"
+                if harvest.is_dir():
+                    roots.append(harvest)
+                roots.append(target_dir)
+        else:
+            roots = [input_root]
+    elif input_root is not None:
+        roots = []
     else:
         roots = [
             target_dir for target_dir in sorted(out_dir.iterdir() if out_dir.is_dir() else [])
@@ -2741,9 +2807,20 @@ def main() -> int:
 
     harvest_mapping: dict[str, str] = {}
     harvest_status: dict[str, int] = {}
-    harvest_index_path = Path(args.harvest_index).expanduser() if args.harvest_index else (scope_dir / ".harvest" / "harvest.json")
-    if harvest_index_path.is_file():
-        harvest_mapping, harvest_status = load_harvest_index(harvest_index_path)
+    index_paths: list[Path] = []
+    if args.harvest_index:
+        index_paths.append(Path(args.harvest_index).expanduser())
+    else:
+        index_paths.append(scope_dir / ".harvest" / "harvest.json")
+        for target_dir in sorted(out_dir.iterdir() if out_dir.is_dir() else []):
+            if target_dir.is_dir() and in_scope_host(target_dir.name, scope):
+                index_paths.extend(sorted(target_dir.glob("*-harvest.json")))
+    for index_path in dict.fromkeys(path for path in index_paths if path.is_file()):
+        part_mapping, part_status = load_harvest_index(index_path)
+        harvest_mapping.update(part_mapping)
+        for url, status in part_status.items():
+            harvest_status.setdefault(url, status)
+    if harvest_mapping:
         print(f"[AI] harvest: {len(harvest_mapping)} arquivo(s) mapeado(s) para URL de origem", flush=True)
 
     for index, path in enumerate(candidates, 1):
@@ -2948,7 +3025,7 @@ def main() -> int:
         endpoints_before = len(api_index)
         extract_api_endpoints(result["text"], result["url"], scope, page_base, api_index)
         extract_static_links(result["text"], result["url"], scope, page_kind, link_index, api_index)
-        detect_technologies(result["url"], result["headers"], result["text"], technology_index)
+        detect_technologies(urlparse(result["url"]).hostname or result["url"], result["headers"], result["text"], technology_index)
         page_insight = deep_scan_file(
             result["url"], result["text"], page_kind, scope,
             endpoint_count=max(0, len(api_index) - endpoints_before),
@@ -2995,7 +3072,7 @@ def main() -> int:
         endpoints_before = len(api_index)
         extract_api_endpoints(result["text"], url, scope, js_base, api_index)
         extract_static_links(result["text"], url, scope, "javascript", link_index, api_index)
-        detect_technologies(url, result["headers"], result["text"], technology_index)
+        detect_technologies(urlparse(url).hostname or url, result["headers"], result["text"], technology_index)
         js_insight = deep_scan_file(
             url, result["text"], "javascript", scope,
             endpoint_count=max(0, len(api_index) - endpoints_before),

@@ -18,6 +18,7 @@ for target in $(cat target.txt); do
           --json-output "$dir/$target-bird-craftjs.json"
           --routes-output "$dir/$target-ROUTES"
           --routes-fuzz-output "$dir/$target-ROUTES-FUZZ"
+          --fuzz-hits-output "$dir/$target-FUZZ-HITS"
           --scope-domain "${BIRD_SCOPE_DOMAIN:-$target}"
           --include-subdomains
           --validate-limit "${BIRD_VALIDATE_LIMIT:-300}")

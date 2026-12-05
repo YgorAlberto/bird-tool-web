@@ -254,6 +254,11 @@ Limpeza aplicada às rotas:
   `?plano=&ciclo=` (chave preservada, valor descartado);
 - `http://` e `https://` da mesma rota viram **um** endpoint, com o campo `schemes`
   listando os dois;
+- caminhos de infraestrutura/administração (actuator, metrics, `.env`, `.git`, swagger,
+  wp-json, backup…) **não** entram no inventário de endpoints: vão para
+  `<target>-FUZZ-HITS` e para os links, porque são achado de fuzz/configuração;
+- endpoints derivados de resposta com erro (status ≥ 400) são descartados — o corpo
+  ainda é usado para segredos e links, mas não gera rota;
 - parâmetro de rota passa por validação de plausibilidade: um léxico de parâmetros
   conhecidos, a lista de identificadores declarados/importados no próprio arquivo
   (se `:nome` é uma variável, é código minificado) e a forma do nome (1–2 letras,
@@ -464,10 +469,18 @@ A IA:
 - reporta somente achados relevantes e confirmáveis.
 
 O inventário de endpoints de API aparece separado dos achados. Ele mostra método,
-rota, host (quando evidenciado), `host_source`, parâmetros e as fontes exatas onde o
-endpoint foi encontrado. Rotas sem host aparecem como rota (`/api/v1/x`), sem link
-quebrado e sem domínio inventado. O JSON também traz `links` (rotas/links do scraping
-estático) e `external_hosts` (domínios de terceiros citados no código).
+rota, host (quando evidenciado), `host_source`, parâmetros, status HTTP e as fontes
+exatas onde o endpoint foi encontrado. Regras:
+
+- **URL completa só entra se responder**: 404/erro de servidor ficam de fora (o código
+  HTTP aparece no lugar quando validado); rotas relativas entram porque não são testáveis;
+- cada linha diz **onde** o caminho foi achado (URL do JS, HTML, JSON, sitemap…);
+- a análise cobre **todos os subdomínios** do escopo: o wrapper da IA aponta para a raiz
+  do `OUT-WEB-BIRD/` e ela percorre o `.harvest` de cada subdomínio.
+
+O JSON também traz `links` (rotas/links do scraping estático), `external_hosts`
+(domínios de terceiros citados no código) e `deep_analysis.summary.by_host`
+(infraestrutura, tecnologias, sinais e risco **agrupados por subdomínio**).
 
 A IA é **independente** do Bird-CraftJS: não importa o resultado filtrado dele, faz a
 sua própria extração sobre o material coletado (`--input-dir .harvest`) e chega às
@@ -530,8 +543,11 @@ deep_analysis.files     → por arquivo: kind, bytes, lines, endpoints, risk,
 deep_analysis.llm_notes → notas por arquivo devolvidas pela segunda leitura
 ```
 
-No dashboard, a página `IA Findings` ganhou a seção **Leitura profunda por arquivo**
-(risco, tema, endpoints, destaques, sinais e nota da IA, com busca e filtro por faixa).
+No dashboard, a página `IA Findings` mostra a seção **Infra e sinais por subdomínio**,
+que funde a leitura profunda com a infraestrutura detectada (WAF/CDN/Cloud): uma linha
+por subdomínio com provedor, tecnologias, sinais, risco e volume de arquivos/endpoints.
+O agrupamento é por **informação**, não por URL — várias URLs mostram o mesmo dado e
+uma resposta 404 ainda pode revelar infraestrutura.
 
 ### Ollama e limites
 

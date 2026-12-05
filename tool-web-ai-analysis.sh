@@ -1,11 +1,11 @@
 #!/bin/bash
-# Análise IA em segundo plano. Lê o material baixado/clonado (Bird-Harvest) e faz a
-# própria extração, sem depender do resultado filtrado do Bird-CraftJS.
+# Análise IA em segundo plano. Lê o material baixado/clonado (Bird-Harvest) de TODOS
+# os subdomínios do escopo e faz a própria extração, sem depender do Bird-CraftJS.
 scope="${BIRD_SCOPE_DOMAIN:-$(head -n 1 OUT-WEB-BIRD/.current-scope 2>/dev/null)}"
 [ -z "$scope" ] && exit 1
 args=(--out-dir OUT-WEB-BIRD --dashboard-dir dashboard --scope-domain "$scope")
-harvest="OUT-WEB-BIRD/$scope/.harvest"
-if [ -d "$harvest" ]; then
-    args+=(--input-dir "$harvest" --harvest-index "OUT-WEB-BIRD/$scope/$scope-harvest.json")
+# raiz do OUT: a IA percorre .harvest de cada subdomínio do escopo
+if compgen -G "OUT-WEB-BIRD/*/.harvest" >/dev/null 2>&1; then
+    args+=(--input-dir OUT-WEB-BIRD)
 fi
 python3 bird-ai-analysis.py "${args[@]}" "${@}"

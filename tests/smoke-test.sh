@@ -287,6 +287,11 @@ check(all("/" in row.get("route", "") for row in endpoints), "campo route sempre
 check(coverage.get("links_discovered", 0) > 0, "rotas/links estáticos no payload")
 check(coverage.get("external_hosts_discovered", 0) > 0, "hosts externos inventariados")
 check(any(row["url"] == "/api/v1/leads" for row in endpoints), "rota relativa exportada como /api/v1/leads")
+check(all(not row.get("host") or int(row.get("status") or 0) < 400 for row in endpoints),
+      "URL completa listada só quando responde (fora 404/erro)")
+check(all(row.get("sources") for row in endpoints), "todo endpoint diz onde foi encontrado (URL de origem)")
+check(not any("/actuator/" in row["url"] or row["url"].rstrip("/").endswith(("/.env", "/metrics")) for row in endpoints),
+      "caminho de infraestrutura fora do inventário de endpoints")
 check(not any(row["url"].startswith("https://HOST") for row in endpoints), "nenhum host fabricado no JSON")
 
 deep = (data.get("deep_analysis") or {})
@@ -304,6 +309,7 @@ check(not any(item["path"].endswith(DERIVED) for item in files),
 check(coverage.get("files_processed", 0) == coverage.get("text_files_total", -1),
       "contagem de cobertura ignora os relatórios derivados")
 check(sorted(summary.get("by_theme") or {}) != [], "temas atribuídos aos arquivos")
+check(bool((summary.get("by_host") or {})), "leitura profunda agrupada por subdomínio")
 check((data.get("coverage") or {}).get("deep_files_scanned", 0) > 0, "cobertura da leitura profunda registrada")
 sys.exit(1 if failures else 0)
 PY

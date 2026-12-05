@@ -616,6 +616,30 @@ MIME_LIKE_RE = re.compile(
 JUNK_PATH_RE = re.compile(
     r"""[(),;\[\]{}<>"'\\]|:\s*nth-|:\s*not\(|:\s*is\(|:\s*where\(|:\s*has\(|https?:/|\s"""
 )
+# Caminhos de infraestrutura/administração revelados por fuzz ou por configuração:
+# são achados do fuzz, não endpoints da aplicação.
+INFRA_PATH_RE = re.compile(
+    r"^/*(?:"
+    r"actuator(?:/|$)|server-status|server-info|phpinfo(?:\.php)?|php-fpm-status|nginx_status|"
+    r"metrics|prometheus|healthz?|health/(?:live|ready)|livez|readyz|startup|diagnostics|"
+    r"\.env(?:\.[a-z]+)?$|\.git(?:/|$)|\.svn(?:/|$)|\.hg(?:/|$)|\.DS_Store|"
+    r"swagger(?:-ui)?(?:[./]|$)|v[23]/api-docs|api-docs|openapi(?:\.json|\.ya?ml)?$|redoc|"
+    r"graphiql|jolokia|elmah\.axd|trace\.axd|web\.config|appsettings(?:\.\w+)?\.json|"
+    r"package\.json|composer\.(?:json|lock)|requirements\.txt|Dockerfile|docker-compose\.ya?ml|"
+    r"\.aws/|\.ssh/|id_rsa|id_dsa|server\.key|private\.key|cert\.pem|crossdomain\.xml|"
+    r"wp-config\.php|\.htaccess|\.htpasswd|wp-json(?:/|$)|xmlrpc\.php|adminer(?:\.php)?|"
+    r"phpmyadmin|pma(?:/|$)"
+    r")",
+    re.I,
+)
+
+
+def is_infra_path(route):
+    """Verdadeiro para caminhos de infraestrutura/admin descobertos por fuzz ou config."""
+    path = (route or "").split("?", 1)[0].lstrip("/")
+    return bool(INFRA_PATH_RE.match(path))
+
+
 BARE_BASE_RE = re.compile(
     r"^/(?:api|rest|graphql|gql|rpc|oauth|session|auth|backend|service|services|"
     r"gateway|internal|admin|v\d+)(?:/v\d+)?$",
@@ -2375,6 +2399,10 @@ class Scanner:
             if not self._in_scope(f"{endpoint.scheme or 'https'}://{endpoint.host}/"):
                 self._add_link(LinkItem(endpoint.url, "out-of-scope-endpoint", endpoint.source))
                 return
+        if is_infra_path(endpoint.route):
+            # caminho de infraestrutura: inventariado como link, não como endpoint
+            self._add_link(LinkItem(endpoint.url, "infra-route", endpoint.source))
+            return
         # A mesma rota em http e https é o mesmo endpoint: um registro, dois esquemas.
         key = (endpoint.method, endpoint.host, endpoint.route)
         with self.lock:
@@ -2451,11 +2479,15 @@ class Scanner:
                 self.findings[key] = finding
 
     # -- análise -----------------------------------------------------------
-    def _analyze(self, text, source, context_url):
+    def _analyze(self, text, source, context_url, allow_endpoints=True):
         endpoints, findings, links = self.extractor.extract(
             text, source, context_url, assume_origin=self.assume_origin
         )
         for endpoint in endpoints:
+            if not allow_endpoints:
+                # corpo de erro ainda revela segredo/link, mas não é endpoint da app.
+                self._add_link(LinkItem(endpoint.url, "erro-resposta", source))
+                continue
             self._add_endpoint(endpoint)
         for finding in findings:
             self._add_finding(finding)
@@ -2759,6 +2791,22 @@ class Scanner:
             return
         for endpoint in candidates:
             known = self.harvest_status.get(endpoint.url)
+            if not known:
+                parsed = urlparse(endpoint.url)
+                known = self.harvest_status.get(
+                    urlunparse((parsed.scheme, parsed.netloc, parsed.path or "/", "", parsed.query, ""))
+                )
+            if not known:
+                # mesmo host: tenta qualquer esquema/variação de barra final
+                parsed = urlparse(endpoint.url)
+                for candidate in (
+                    urlunparse(("https", parsed.netloc, parsed.path or "/", "", parsed.query, "")),
+                    urlunparse(("http", parsed.netloc, parsed.path or "/", "", parsed.query, "")),
+                    urlunparse(("https", parsed.netloc, (parsed.path or "/").rstrip("/") or "/", "", "", "")),
+                ):
+                    if candidate in self.harvest_status:
+                        known = self.harvest_status[candidate]
+                        break
             if known:
                 endpoint.status = known
         pending = [endpoint for endpoint in candidates if not endpoint.status]
@@ -2957,6 +3005,24 @@ def collect_fuzz_routes(scanner):
         if is_fuzzing_route(resolved["route"]):
             routes.add(resolved["route"])
     return sorted(routes)
+
+
+def write_fuzz_hits(scanner, path):
+    """Lista o que o mini-fuzz encontrou (caminhos, status e URL), fora do inventário."""
+    if not path:
+        return 0
+    rows = []
+    for endpoint in scanner.endpoints.values():
+        if is_infra_path(endpoint.route):
+            rows.append(f"{endpoint.status or 0}\t{endpoint.url}")
+    for link in scanner.links.values():
+        if "infra-route" in link.kind:
+            rows.append(f"0\t{link.value}")
+    rows = sorted(set(rows))
+    if rows:
+        write_private_text(path, "\n".join(rows) + "\n")
+        print(f"{Fore.GREEN}[OK] Caminhos de infraestrutura ({len(rows)}): {path}")
+    return len(rows)
 
 
 def write_routes_report(scanner, routes_file, fuzz_file=None):
@@ -3227,6 +3293,10 @@ def build_parser():
         help="grava a lista de rotas (sem esquema/host, uma por linha) para wordlist de fuzzing",
     )
     parser.add_argument(
+        "--fuzz-hits-output",
+        help="grava os caminhos de infraestrutura encontrados (fora do inventário de endpoints)",
+    )
+    parser.add_argument(
         "--routes-fuzz-output",
         help="grava a mesma lista com :param trocado por FUZZ (pronto para ffuf/wfuzz)",
     )
@@ -3378,6 +3448,7 @@ def main(argv=None):
         )
     generate_report(scanner, args.output, args.redact_secrets, int(args.timeout))
     routes = write_routes_report(scanner, args.routes_output, args.routes_fuzz_output)
+    write_fuzz_hits(scanner, args.fuzz_hits_output)
     if args.json_output:
         generate_json_report(
             scanner, args.json_output, args.redact_secrets, int(args.timeout), routes=routes
