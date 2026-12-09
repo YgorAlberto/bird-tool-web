@@ -162,7 +162,7 @@ echo "-- 1c) Bird-Harvest: download + mirror + mini-fuzz (pasta temporária)"
 HARVEST="$TMP_DIR/harvest"
 python3 "$ROOT_DIR/bird-harvest.py" \
     -f "$TMP_DIR/targets.txt" --scope-domain "$SCOPE" \
-    --harvest-dir "$HARVEST" --json-output "$HARVEST/harvest.json" \
+    --harvest-dir "$HARVEST" --json-output "$TMP_DIR/harvest-index.json" \
     --list-output "$HARVEST/LIST" --urls-output "$HARVEST/URLS" \
     --fuzz-limit 500 --threads 8 --delay 0 --timeout 4 --no-mirror \
     >"$TMP_DIR/harvest.log" 2>&1
@@ -221,6 +221,7 @@ PYC
 mkdir -p "$TMP_DIR/out2/$SCOPE"
 python3 "$ROOT_DIR/bird-ai-analysis.py" --out-dir "$TMP_DIR/out2" --dashboard-dir "$TMP_DIR/dash2" \
     --scope-domain "$SCOPE" --input-dir "$HARVEST" --harvest-index "$HARVEST/harvest.json" \
+    --purge-harvest \
     --no-llm --page-limit 0 --fuzz-limit 0 --active-web-limit 0 --bucket-limit 0 \
     --rdap-limit 0 --sitemap-limit 0 --http-timeout 2 >"$TMP_DIR/ai2.log" 2>&1
 [[ $? -eq 0 ]] && ok "IA executada sobre o harvest" || fail "IA falhou no harvest"
@@ -240,6 +241,8 @@ check(not any("|" in (e.get("url") or "") for e in endpoints), "IA sem separador
 check(not any(e.get("url", "").endswith("/:n") for e in endpoints), "IA não gera rota só com :param")
 sys.exit(1 if failures else 0)
 PYA
+[[ $? -eq 0 ]] || FAILURES=$((FAILURES + 1))
+[[ ! -d "$HARVEST" ]] && ok "pasta temporária apagada após a IA" || fail "coleta temporária permaneceu no disco"
 [[ $? -eq 0 ]] || FAILURES=$((FAILURES + 1))
 
 echo

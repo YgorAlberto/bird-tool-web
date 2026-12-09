@@ -196,6 +196,9 @@ if [[ "$BIRD_AI_ENABLED" == "1" ]]; then
     echo "🤖 Iniciando análise IA em segundo plano..."
     nohup ./tool-web-ai-analysis.sh > "OUT-WEB-BIRD/$BIRD_SCOPE_DOMAIN/$BIRD_SCOPE_DOMAIN-bird-ai.log" 2>&1 &
     echo "🤖 PID da análise IA: $!"
+    echo "🧹 A coleta temporária (${BIRD_HARVEST_BASE:-/tmp/bird-tool-web}) será apagada ao final da IA."
+else
+    ./tool-bird-harvest.sh --purge
 fi
 
 echo ""

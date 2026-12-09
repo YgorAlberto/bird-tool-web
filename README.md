@@ -271,15 +271,36 @@ Limpeza aplicada às rotas:
 
 ## Coleta: Bird-Harvest
 
-Antes da análise, o `tool-bird-harvest.sh` monta em `OUT-WEB-BIRD/<target>/.harvest/`
-(removida a cada execução) todo o material que será analisado:
+Antes da análise, o `tool-bird-harvest.sh` monta **fora do diretório do projeto** (para
+não pesar na sincronização com a nuvem) todo o material que será analisado:
 
 ```text
-.harvest/
+/tmp/bird-tool-web/<escopo>/<alvo>/
   responses/   respostas HTTP dos links (com URL de origem no índice)
   mirror/      espelho do site feito com wget
-  harvest.json índice: url, status, content-type, tamanho, sha256 e arquivo local
+  harvest.json índice completo: url, status, content-type, tamanho, sha256 e arquivo
 ```
+
+No `OUT-WEB-BIRD/<alvo>/` fica apenas um índice **compacto**
+(`<alvo>-harvest.json`, alguns KB: arquivos + caminho do harvest + estatísticas) e a
+lista de arquivos (`<alvo>-HARVEST-LIST`), que é o que o craft e a IA consomem.
+
+A pasta temporária é **apagada automaticamente** ao final da análise IA (inclusive em
+erro). Se a IA estiver desativada, o fluxo apaga logo após o relatório. Para limpar
+manualmente:
+
+```bash
+./tool-bird-harvest.sh --purge          # remove /tmp/bird-tool-web/<escopo>
+rm -rf /tmp/bird-tool-web               # remove tudo
+```
+
+Ajustes:
+
+```bash
+BIRD_HARVEST_BASE=/tmp/bird-tool-web    # base temporária (troque se /tmp for pequeno)
+```
+
+Se a base não for gravável, o harvest cai para `OUT-WEB-BIRD/<alvo>/.harvest` e avisa.
 
 A ordem importa: **mini-fuzzing → download → mirror**, para que os caminhos
 descobertos pelo fuzz também sejam baixados e entrem no espelho.

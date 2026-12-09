@@ -11,6 +11,7 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -1604,6 +1605,22 @@ def validate_endpoint_status(
     return sum(1 for row in pending if row.get("status"))
 
 
+def purge_harvest(base: Path | None, legacy: list[Path]) -> None:
+    """Remove a pasta temporária da coleta (não fica no diretório sincronizado)."""
+    removed = 0
+    targets = ([base] if base else []) + list(legacy)
+    for target in targets:
+        if not target or not target.exists():
+            continue
+        try:
+            shutil.rmtree(target)
+            removed += 1
+        except OSError as exc:
+            print(f"[!] não foi possível remover {target}: {exc}", file=sys.stderr, flush=True)
+    if removed:
+        print(f"[AI] coleta temporária removida ({removed} pasta(s))", flush=True)
+
+
 def is_text_file(path: Path) -> tuple[bool, str]:
     """Aceita todo arquivo textual com dado útil; rejeita mídia e binários."""
     suffix = path.suffix.lower()
@@ -2685,6 +2702,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dashboard-dir", default="dashboard")
     parser.add_argument("--scope-domain", required=True)
     parser.add_argument("--input-dir", help="diretório do harvest a analisar (padrão: OUTPUT do alvo)")
+    parser.add_argument("--harvest-base", help="base temporária do harvest (ex.: /tmp/bird-tool-web/<escopo>)")
+    parser.add_argument("--purge-harvest", action="store_true", help="apaga a pasta temporária ao terminar")
     parser.add_argument("--harvest-index", help="índice JSON do Bird-Harvest (arquivo -> URL de origem)")
     parser.add_argument("--validate-limit", type=int, default=200, help="máximo de URLs completas validadas por HTTP")
     parser.add_argument("--model", default=os.environ.get("BIRD_AI_MODEL", "deepseek-r1:14b"))
@@ -2747,6 +2766,8 @@ def main() -> int:
             publish_dashboard(dashboard, payload, "error", message)
             atomic_text(output, json.dumps(dict(payload, status="error", error=message), ensure_ascii=False, indent=2) + "\n")
             print(f"[ERRO] {message}", file=sys.stderr)
+            if args.purge_harvest and harvest_base is not None:
+                purge_harvest(harvest_base, [])
             return 2
         print(f"[AI] v{VERSION} · modo rápido · limite de {llm_budget} chamada(s) Ollama", flush=True)
 
@@ -2768,7 +2789,13 @@ def main() -> int:
     llm_file_notes: list[dict[str, Any]] = []
 
     candidates = []
-    if input_root is not None and input_root.is_dir():
+    harvest_base = Path(args.harvest_base).expanduser().resolve() if args.harvest_base else None
+    if harvest_base is not None and harvest_base.is_dir():
+        roots = [harvest_base]
+        for child in sorted(harvest_base.iterdir()):
+            if child.is_dir():
+                hosts.add(child.name.lower().rstrip("."))
+    elif input_root is not None and input_root.is_dir():
         # --input-dir aceita um harvest isolado OU a raiz OUT-WEB-BIRD: no segundo
         # caso entram os harvests de todos os subdomínios do escopo.
         scope_dirs = [
@@ -2798,7 +2825,17 @@ def main() -> int:
         # Dentro de um harvest, só o material baixado é evidência: o índice,
         # a lista e o log ficam de fora.
         subdirs = [root / name for name in ("responses", "mirror") if (root / name).is_dir()]
-        for path in sorted(p for base in (subdirs or [root]) for p in base.rglob("*")):
+        if not subdirs:
+            # base do escopo: cada subpasta é um alvo com responses/mirror dentro
+            nested = [
+                child / name
+                for child in sorted(root.iterdir())
+                if child.is_dir()
+                for name in ("responses", "mirror")
+                if (child / name).is_dir()
+            ]
+            subdirs = nested or [root]
+        for path in sorted(p for base in subdirs for p in base.rglob("*")):
             if path.is_symlink() or not path.is_file():
                 continue
             if path.name.endswith(("-bird-ai-findings.json", "-bird-ai-manifest.json", "-bird-ai.log")):
@@ -3322,6 +3359,11 @@ def main() -> int:
     atomic_text(manifest_output, json.dumps({"scope_domain": scope, "coverage": coverage, "files": manifest}, ensure_ascii=False, indent=2) + "\n")
     publish_dashboard(dashboard, payload, "ready")
     print(f"[OK] {len(findings)} achado(s) adicionais · {files_processed}/{files_eligible} arquivo(s) textual(is) · {chunks_processed}/{chunks_expected} chamada(s) LLM · {output}")
+    if args.purge_harvest:
+        legacy = sorted(scope_dir.glob("*/.harvest")) if scope_dir.is_dir() else []
+        if harvest_base is None and input_root is not None and (input_root / "responses").is_dir():
+            legacy.append(input_root)
+        purge_harvest(harvest_base, legacy)
     return 0
 
 
@@ -3333,6 +3375,9 @@ if __name__ == "__main__":
     except Exception as exc:
         fallback_args = parse_args()
         fallback_scope = normalize_scope(fallback_args.scope_domain)
+        if getattr(fallback_args, "purge_harvest", False):
+            base = getattr(fallback_args, "harvest_base", None)
+            purge_harvest(Path(base).expanduser().resolve() if base else None, [])
         message = f"Falha não tratada: {type(exc).__name__}: {exc}"
         fallback_payload = {
             "schema_version": 1,

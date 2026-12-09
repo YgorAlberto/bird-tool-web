@@ -777,9 +777,28 @@ def main(argv: list[str] | None = None) -> int:
     payload["stats"]["links_in"] = len(urls)
     payload["stats"]["fuzz_paths"] = len(wordlist)
 
-    json_output = Path(args.json_output) if args.json_output else harvest_dir / "harvest.json"
-    json_output.parent.mkdir(parents=True, exist_ok=True)
-    json_output.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # Índice completo (com todas as entradas) fica na pasta temporária.
+    full_index = harvest_dir / "harvest.json"
+    full_index.parent.mkdir(parents=True, exist_ok=True)
+    full_index.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # Índice compacto no OUT: só o necessário (arquivos, status resumido e caminho do
+    # harvest), para não pesar na sincronização com a nuvem.
+    if args.json_output:
+        compact = {
+            key: payload.get(key)
+            for key in ("tool", "version", "scope_domain", "generated_at", "harvest_dir")
+        }
+        compact["stats"] = payload.get("stats", {})
+        compact["files"] = payload.get("files", [])
+        compact["fuzz_hits"] = len(payload.get("fuzz") or [])
+        compact["origins"] = payload.get("origins", [])
+        compact["full_index"] = str(full_index)
+        compact_path = Path(args.json_output)
+        if compact_path.resolve() != full_index.resolve():
+            compact_path.parent.mkdir(parents=True, exist_ok=True)
+            compact_path.write_text(json.dumps(compact, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    json_output = full_index
 
     if args.list_output:
         files = [str(harvest_dir / item["file"]) for item in payload["files"]]
