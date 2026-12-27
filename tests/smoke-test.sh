@@ -382,6 +382,30 @@ else
     fail "target-full.txt não foi gerado"
 fi
 
+
+# ---------------------------------------------------------------------------
+# Descrição de subdomínios (offline: sem DNS/HTTP externos)
+# ---------------------------------------------------------------------------
+echo
+echo "-- 4) bird-subdomains.py: lista de rótulos e merge"
+python3 - "$ROOT_DIR/bird-subdomains.py" <<'PYSUB'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("subs", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+labels = mod.build_labels(1000)
+failures = []
+def check(cond, msg):
+    print(("  [ok] " if cond else "  [FALHA] ") + msg)
+    if not cond: failures.append(msg)
+check(len(labels) <= 1000, f"lista de rótulos limitada a 1000 ({len(labels)})")
+for label in ("staging", "hml", "dev", "prd", "prod", "homolog", "qa", "uat"):
+    check(label in labels, f"rótulo {label} presente")
+check(any("-" in label for label in labels), "combinações com ambiente (api-dev, dev-api)")
+sys.exit(1 if failures else 0)
+PYSUB
+[[ $? -eq 0 ]] || FAILURES=$((FAILURES + 1))
+
 echo
 if [[ $FAILURES -eq 0 ]]; then
     echo "== RESULTADO: OK =="

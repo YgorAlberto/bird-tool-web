@@ -791,6 +791,7 @@ def main(argv: list[str] | None = None) -> int:
         }
         compact["stats"] = payload.get("stats", {})
         compact["files"] = payload.get("files", [])
+        compact["mirror_files"] = payload.get("mirror_files", [])
         compact["fuzz_hits"] = len(payload.get("fuzz") or [])
         compact["origins"] = payload.get("origins", [])
         compact["full_index"] = str(full_index)

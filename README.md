@@ -25,7 +25,8 @@ saídas geradas versionadas (ver `.gitignore`).
 | `BIRD-TOOL-WEB-v4.sh` | orquestrador do fluxo completo |
 | `dependencias.sh` | instala/atualiza as dependências |
 | `target.txt` | escopo da execução (um domínio) |
-| `parsing-domains.sh` | consolida subdomínios + Certificate Transparency em `target-full.txt` |
+| `parsing-domains.sh` | consolida subdomínios das saídas das ferramentas + Certificate Transparency em `target-full.txt` |
+| `bird-subdomains.py` + `tool-bird-subdomains.sh` | descoberta complementar: crt.name, dnsdumpster e brute-force de rótulos comuns |
 | `domain-validator.sh` | valida a resolução dos subdomínios |
 | `tool-katana.sh` | crawl com Katana (duas passadas) |
 | `tool-assetfinder.sh`, `tool-sublist3r.sh`, `tool-subfinder.sh` | descoberta de subdomínios |
@@ -59,6 +60,7 @@ deseja instalar ou atualizar dependências antes da execução.
 Descoberta inicial
   → Katana
   → parsing dos domínios (+ Certificate Transparency no crt.name)
+  → busca complementar (dnsdumpster + brute-force de rótulos)
   → validação dos subdomínios
   → segunda rodada das ferramentas principais
   → Katana novamente
@@ -103,6 +105,50 @@ BIRD_CRT_URL=...       # endpoint alternativo (usado nos testes)
 
 Para escopos grandes, diminua `BIRD_CRT_MAX` — cada nome novo passa por `host` no
 `domain-validator.sh`.
+
+## Descoberta de subdomínios
+
+Duas fases trabalham juntas e escrevem na mesma lista (`target-full.txt`):
+
+1. `parsing-domains.sh` — varre `OUT-WEB-BIRD/` e consulta o **crt.name** (com fallback
+   crt.sh);
+2. `tool-bird-subdomains.sh` — busca **dnsdumpster** (fluxo CSRF; fallback HostSearch),
+   repete CT e roda **brute-force** de até 1000 rótulos, incluindo:
+
+```text
+staging, hml, dev, prd, prod, homolog, homologacao, qa, uat, preprod, beta,
+sandbox, demo, old, legacy, internal, ...
+api, app, web, www, admin, portal, painel, auth, sso, static, cdn, files, db, ws,
+gateway, mail, vpn, ...
+api-dev, dev-api, hml-app, app-hml, dev1..20, prod1..2, ...
+```
+
+O brute-force também prefixa os subdomínios já encontrados (até 40 hosts × 20 rótulos)
+com orçamento 3:1 entre apex e subdomínio. Havendo **wildcard DNS** (qualquer
+`*.escopo` resolvendo), as correspondências com os mesmos IPs são descartadas.
+
+Tudo é filtrado para o domínio autorizado e deduplicado. Saídas:
+
+```text
+target-full.txt                          lista única (validação + segunda rodada)
+OUT-WEB-BIRD/<escopo>/<escopo>-SUBDOMAINS
+OUT-WEB-BIRD/<escopo>/<escopo>-subdomains.json   (com o que veio de cada fonte)
+```
+
+Ajustes:
+
+```bash
+BIRD_SUB_CRT=0 / BIRD_SUB_DNSDUMPSTER=0 / BIRD_SUB_BRUTE=0
+BIRD_SUB_BRUTE_LIMIT=1000   # consultas DNS
+BIRD_SUB_BRUTE_LABELS=1000  # rótulos
+BIRD_SUB_THREADS=40
+```
+
+Rode manualmente:
+
+```bash
+./tool-bird-subdomains.sh
+```
 
 ## Script principal
 
@@ -304,6 +350,11 @@ Se a base não for gravável, o harvest cai para `OUT-WEB-BIRD/<alvo>/.harvest` 
 
 A ordem importa: **mini-fuzzing → download → mirror**, para que os caminhos
 descobertos pelo fuzz também sejam baixados e entrem no espelho.
+
+As **fontes** exibidas no Bird-Craft são sempre a URL real de onde o dado veio
+(`https://dominio.com/assets/main.js`), nunca o caminho do arquivo baixado em `/tmp` —
+necessário para abrir/validar diretamente na web. A caixa de fontes do dashboard
+mostra exatamente essa URL.
 
 O mini-fuzz testa ~2 400 caminhos focados (swagger/OpenAPI, actuator, painéis,
 CMS — WordPress/Joomla/Drupal/Magento/Shopify/Ghost/Strapi —, `.env`/`.git`/backups,

@@ -634,6 +634,23 @@ INFRA_PATH_RE = re.compile(
 )
 
 
+def url_from_mirror_path(path_str):
+    """Deriva a URL original de um arquivo dentro de <harvest>/mirror/<origem>/<host>/..."""
+    parts = Path(str(path_str)).parts
+    if "mirror" not in parts:
+        return ""
+    index = parts.index("mirror")
+    rest = parts[index + 1:]
+    if len(rest) < 2:
+        return ""
+    origin_dir, host_part = rest[0], unquote(rest[1])
+    scheme = "https" if origin_dir.startswith("https") else "http"
+    tail = "/".join(unquote(part) for part in rest[2:])
+    if tail.endswith("index.html"):
+        tail = tail[: -len("index.html")]
+    return f"{scheme}://{host_part}/{tail}".rstrip("/")
+
+
 def is_infra_path(route):
     """Verdadeiro para caminhos de infraestrutura/admin descobertos por fuzz ou config."""
     path = (route or "").split("?", 1)[0].lstrip("/")
@@ -2664,7 +2681,7 @@ class Scanner:
             resolved_path = Path(item.locator).resolve()
             source = resolved_path.as_uri()
             context = item.context_url or self.base_url
-            mapped_url = self.url_map.get(str(resolved_path))
+            mapped_url = self.url_map.get(str(resolved_path)) or url_from_mirror_path(resolved_path)
             if mapped_url:
                 source = mapped_url
                 context = item.context_url or mapped_url

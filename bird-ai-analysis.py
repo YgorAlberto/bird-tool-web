@@ -1621,6 +1621,23 @@ def purge_harvest(base: Path | None, legacy: list[Path]) -> None:
         print(f"[AI] coleta temporária removida ({removed} pasta(s))", flush=True)
 
 
+def url_from_mirror_path(path_str):
+    """Deriva a URL original de um arquivo dentro de <harvest>/mirror/<origem>/<host>/..."""
+    parts = Path(str(path_str)).parts
+    if "mirror" not in parts:
+        return ""
+    index = parts.index("mirror")
+    rest = parts[index + 1:]
+    if len(rest) < 2:
+        return ""
+    origin_dir, host_part = rest[0], unquote(rest[1])
+    scheme = "https" if origin_dir.startswith("https") else "http"
+    tail = "/".join(unquote(part) for part in rest[2:])
+    if tail.endswith("index.html"):
+        tail = tail[: -len("index.html")]
+    return f"{scheme}://{host_part}/{tail}".rstrip("/")
+
+
 def is_text_file(path: Path) -> tuple[bool, str]:
     """Aceita todo arquivo textual com dado útil; rejeita mídia e binários."""
     suffix = path.suffix.lower()
@@ -2867,7 +2884,7 @@ def main() -> int:
         except ValueError:
             entry_path = str(path)
         entry = {"path": entry_path, "bytes": path.stat().st_size, "processed": False, "reason": reason, "semantic_candidate": False}
-        source_label = harvest_mapping.get(str(path.resolve()), entry_path)
+        source_label = harvest_mapping.get(str(path.resolve())) or url_from_mirror_path(path) or entry_path
         if is_derived_output(path.name):
             # Saída da própria suíte: não é evidência (a IA analisa o harvest).
             entry["derived"] = True
