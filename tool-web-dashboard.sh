@@ -49,11 +49,15 @@ extract_base_domain() {
 
 build_scope() {
     > "$SCOPE_DOMAINS_FILE"
+    local saved_scope=""
     if [[ -s "$SCOPE_FILE" ]]; then
-        local saved_scope
         saved_scope=$(head -n 1 "$SCOPE_FILE" | sed -E 's#^https?://##;s#/.*$##;s/:.*$//' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
-        [[ -n "$saved_scope" ]] && echo "$saved_scope" > "$SCOPE_DOMAINS_FILE"
     fi
+    # fallback: target.txt do projeto (evita dashboard "ESCOPO" vazio)
+    if [[ -z "$saved_scope" && -s "${SCRIPT_DIR}/target.txt" ]]; then
+        saved_scope=$(head -n 1 "${SCRIPT_DIR}/target.txt" | sed -E 's#^[A-Za-z][A-Za-z0-9+.-]*://##;s#/.*$##;s#:.*$##' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    fi
+    [[ -n "$saved_scope" ]] && echo "$saved_scope" > "$SCOPE_DOMAINS_FILE"
     if [[ ! -s "$SCOPE_DOMAINS_FILE" ]]; then
     for target_dir in "$OUT_DIR"/*/; do
         [[ ! -d "$target_dir" ]] && continue
@@ -64,8 +68,13 @@ build_scope() {
     fi
     sort -u "$SCOPE_DOMAINS_FILE" -o "$SCOPE_DOMAINS_FILE"
     PRIMARY_DOMAIN=$(head -n 1 "$SCOPE_DOMAINS_FILE")
+    if [[ -z "$PRIMARY_DOMAIN" ]]; then
+        log_error "Escopo vazio: nenhum domínio em OUT-WEB-BIRD/.current-scope, target.txt ou pastas de alvo."
+        log_error "Rode o fluxo (./BIRD-TOOL-WEB-v4.sh) ou preencha target.txt antes de gerar o relatório."
+        exit 1
+    fi
     [[ $(wc -l < "$SCOPE_DOMAINS_FILE" | tr -d ' ') -gt 1 ]] && PRIMARY_DOMAIN="MULTI-SCOPE"
-    REPORT_TITLE="W-BRID - ${PRIMARY_DOMAIN:-ESCOPO}"
+    REPORT_TITLE="W-BRID - ${PRIMARY_DOMAIN}"
     export OUT_DIR DASHBOARD_DIR PRIMARY_DOMAIN REPORT_TITLE
     log_info "Escopo: $(cat "$SCOPE_DOMAINS_FILE" | tr '\n' ', ' | sed 's/,$//')"
 }
@@ -782,15 +791,21 @@ $(generate_nav "subdomains")
         <button class="export-btn" onclick="exportCSV()">📄 CSV</button>
         <button class="export-btn" onclick="exportJSON()">📋 JSON</button>
     </div>
+    <div class="filter-bar" style="align-items:center">
+        <button class="export-btn" onclick="wbCopyScan('nmap')" title="nmap -sS -p- --open -Pn em todos os IPs">📋 nmap (todos os IPs)</button>
+        <button class="export-btn" onclick="wbCopyScan('ips')" title="lista de IPs">📋 IPs</button>
+        <button class="export-btn" onclick="wbCopyScan('subs')" title="lista de subdomínios">📋 Subdomínios</button>
+        <button class="export-btn" onclick="wbCopyScan('ports')" title="portas encontradas">📋 Portas</button>
+    </div>
     <div class="table-container">
         <table>
             <thead><tr>
                 <th>#</th>
                 <th>Status</th>
-                <th>Domínio / Subdomínio</th>
-                <th>IPs Relacionados</th>
+                <th>Domínio / Subdomínio <button class="export-btn" style="padding:.1rem .35rem;font-size:.7rem" onclick="wbCopyScan('subs')" title="copiar subdomínios">📋</button></th>
+                <th>IPs Relacionados <button class="export-btn" style="padding:.1rem .35rem;font-size:.7rem" onclick="wbCopyScan('ips')" title="copiar IPs">📋</button></th>
                 <th>Infraestrutura IA</th>
-                <th>Portas + Serviços</th>
+                <th>Portas + Serviços <button class="export-btn" style="padding:.1rem .35rem;font-size:.7rem" onclick="wbCopyScan('ports')" title="copiar portas">📋</button></th>
                 <th>Ações</th>
             </tr></thead>
             <tbody>
@@ -839,6 +854,11 @@ EOFHTML
             if [[ -n "$all_ports_data" ]]; then
                 ports_html="<span class='ports-cell'>$all_ports_data</span>"
             fi
+        fi
+
+        # acumula portas encontradas (para a lista limpa de portas)
+        if [[ -n "$ips" ]]; then
+            echo "$all_ports_data" | grep -oE '[0-9]{1,5}/[a-z0-9-]+' | cut -d/ -f1 >> "${TEMP_DIR}/all_ports.txt"
         fi
 
         # Encode for URLs
@@ -989,6 +1009,44 @@ else:
         idx=$((idx + 1))
     done
 
+    # Listas limpas para copiar: IPs, subdomínios e portas (+ comando nmap)
+    export TEMP_DIR DASHBOARD_DIR
+    python3 - <<'PYSCAN'
+import json, os, pathlib
+temp = pathlib.Path(os.environ.get("TEMP_DIR", "/tmp"))
+validated = temp / "validated_subs.txt"
+ports_file = temp / "all_ports.txt"
+ips, subs = set(), set()
+try:
+    for line in validated.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split("|")
+        if len(parts) < 3 or parts[1].strip() != "active":
+            continue
+        subs.add(parts[0].strip())
+        for ip in parts[2].split(","):
+            ip = ip.strip()
+            if ip:
+                ips.add(ip)
+except OSError:
+    pass
+ports = []
+try:
+    ports = sorted({int(x) for x in ports_file.read_text(encoding="utf-8", errors="replace").split() if x.isdigit()})
+except OSError:
+    pass
+data = {
+    "ips": sorted(ips),
+    "subs": sorted(subs),
+    "ports": ports,
+    "nmap": ("nmap -sS -p- --open -Pn " + " ".join(sorted(ips))) if ips else "",
+    "nmap_file": "nmap -sS -p- --open -Pn -iL ips.txt -oA nmap-full",
+}
+out = pathlib.Path(os.environ.get("DASHBOARD_DIR", "dashboard")) / "assets"
+out.mkdir(parents=True, exist_ok=True)
+(out / "scan-data.js").write_text("window.WBRID_SCAN_DATA=" + json.dumps(data) + ";\n", encoding="utf-8")
+print(f"[scan-data] {len(ips)} IP(s), {len(subs)} subdomínio(s), {len(ports)} porta(s)")
+PYSCAN
+
     # Build list of active subdomains for general fuzz commands
     local active_subs_list=$(grep '|active|' "${TEMP_DIR}/validated_subs.txt" | cut -d'|' -f1 | sort -u | tr '\n' ' ')
 
@@ -1016,7 +1074,8 @@ print('</div></div>')
 " >> "${DASHBOARD_DIR}/subdomains.html"
 
     cat >> "${DASHBOARD_DIR}/subdomains.html" <<'EOFHTML'
-</div><script src="assets/ai-data.js"></script><script src="assets/script.js"></script><script>
+</div><script src="assets/ai-data.js"></script><script src="assets/scan-data.js"></script><script src="assets/script.js"></script><script>
+function wbCopyScan(key){const d=window.WBRID_SCAN_DATA||{};const v=key==='nmap'?(d.nmap||''):(Array.isArray(d[key])?d[key].join('\n'):'');if(v)wbCopy(v);}
 document.addEventListener('DOMContentLoaded',()=>{const data=window.WBRID_AI_DATA||{},rows=Array.isArray(data.infrastructure)?data.infrastructure:[],byHost={};rows.forEach(item=>{const host=String(item.host||'').toLowerCase();if(host)(byHost[host]||(byHost[host]=[])).push(item)});document.querySelectorAll('.ai-infra-cell').forEach(cell=>{const items=byHost[String(cell.dataset.host||'').toLowerCase()]||[];cell.textContent='';if(!items.length){cell.textContent=data.status==='ready'?'—':'aguardando IA';return}items.slice(0,4).forEach(item=>{const line=document.createElement('div'),provider=document.createElement('strong'),detail=document.createElement('small');provider.textContent=item.provider||'Provedor detectado';detail.textContent=`${item.type||''}${item.ip?' · '+item.ip:''}`;detail.style.display='block';detail.style.color='#64748b';line.append(provider,detail);line.title=item.evidence||'';line.style.marginBottom='.35rem';cell.appendChild(line)})})});
 </script></body></html>
 EOFHTML
