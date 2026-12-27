@@ -118,11 +118,22 @@ process_all_data() {
 
     local total_files=0
 
+    # Lista completa (target-full.txt) e a pasta de cada alvo também são fontes de
+    # subdomínio: tudo que responde DNS entra no dashboard.
+    local full_targets="${OUT_DIR}/../target-full.txt"
+    if [[ -s "$full_targets" ]]; then
+        while IFS= read -r item; do
+            [[ -z "$item" ]] && continue
+            is_in_scope "$item" && echo "$item" >> "$subs_raw"
+        done < "$full_targets"
+    fi
+
     for target_dir in "$OUT_DIR"/*/; do
         [[ ! -d "$target_dir" ]] && continue
         local target=$(basename "$target_dir")
         is_in_scope "$target" || continue
         echo "$target" >> "${TEMP_DIR}/targets.txt"
+        echo "$target" >> "$subs_raw"
 
         for file in "$target_dir"/*; do
             [[ ! -f "$file" || ! -s "$file" ]] && continue
@@ -132,6 +143,13 @@ process_all_data() {
             case "$fname" in
                 *-assetfinder|*-subfinder|*-sublist3r)
                     cat "$file" >> "$subs_raw" ;;
+
+                *-SUBDOMAINS|*-subdomains.txt|*-subdomains)
+                    grep -v '^$' "$file" 2>/dev/null >> "$subs_raw" ;;
+
+                *-subdomains.json)
+                    jq -r '.by_source // {} | to_entries[] | .value[]' "$file" 2>/dev/null >> "$subs_raw" ;;
+
 
                 *-fierce)
                     # Extract Found: entries → domain→IP mapping
@@ -245,18 +263,21 @@ validate_subdomains() {
         # Try DNS lookup first
         local dns_result
         dns_result=$(host -W 2 "$sub" 2>/dev/null)
-        if echo "$dns_result" | grep -q "has address"; then
-            ip=$(echo "$dns_result" | grep "has address" | head -1 | awk '{print $NF}')
+        # Qualquer IP (A ou AAAA) retornado pelo host já torna o subdomínio válido
+        local dns_ips
+        dns_ips=$(echo "$dns_result" | awk '/has address/ {print $NF} /has IPv6 address/ {print $NF}' | sort -u | tr '\n' ',' | sed 's/,$//')
+        if [[ -n "$dns_ips" ]]; then
+            ip="${dns_ips%%,*}"
             status="active"
         fi
 
-        # If no IP from DNS, check fierce/dnsenum mappings
+        # Sem DNS: tenta o mapeamento das ferramentas; havendo IP, também é válido
         if [[ -z "$ip" ]]; then
             ip=$(grep -i "^${sub}|" "$IP_MAP_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
-            # Also search without trailing dot variants
             if [[ -z "$ip" ]]; then
                 ip=$(grep -i "^${sub}\.|" "$IP_MAP_FILE" 2>/dev/null | head -1 | cut -d'|' -f2)
             fi
+            [[ -n "$ip" ]] && status="active"
         fi
 
         # Collect all IPs for this subdomain
