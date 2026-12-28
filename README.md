@@ -10,7 +10,7 @@ O domínio analisado é sempre lido de `target.txt` no início da execução.
 
 ```bash
 echo "dominio-autorizado.example" > target.txt
-./BIRD-TOOL-WEB-v4.sh
+./BIRD-TOOL-WEB.sh
 ```
 
 O script normaliza o domínio, grava o escopo atual em `OUT-WEB-BIRD/.current-scope` e usa esse valor para filtrar o relatório e a IA. Nada deve ficar fixo nos scripts: cada execução deve refletir somente o domínio corrente e seus subdomínios.
@@ -22,7 +22,8 @@ saídas geradas versionadas (ver `.gitignore`).
 
 | Arquivo | Papel |
 | --- | --- |
-| `BIRD-TOOL-WEB-v4.sh` | orquestrador do fluxo completo |
+| `BIRD-TOOL-WEB.sh` | orquestrador do fluxo completo |
+| `VERSION` | versão da ferramenta (4 dígitos: `A.B.C.D`) |
 | `dependencias.sh` | instala/atualiza as dependências |
 | `target.txt` | escopo da execução (um domínio) |
 | `parsing-domains.sh` | consolida subdomínios das saídas das ferramentas + Certificate Transparency em `target-full.txt` |
@@ -158,13 +159,33 @@ Rode manualmente:
 ./tool-bird-subdomains.sh
 ```
 
+## Versão da ferramenta
+
+```bash
+./BIRD-TOOL-WEB.sh --version      # BIRD-TOOL-WEB 4.0.0.1
+```
+
+A versão tem **4 dígitos** (`A.B.C.D`), lidos do arquivo `VERSION`:
+
+| Dígito | Quando muda |
+| --- | --- |
+| **A** (primeiro) | alteração significativa/complexa — arquitetura, novo motor, quebra de fluxo |
+| **B** | nova etapa/feature |
+| **C** | melhoria incremental |
+| **D** (último) | correção/ajuste básico |
+
+O `--version` e o cabeçalho do dashboard mostram a mesma versão. Para uma correção
+básica, incremente só o último dígito (`4.0.0.1` → `4.0.0.2`); para algo complexo,
+incremente o primeiro (`4.0.0.1` → `5.0.0.0`).
+
 ## Script principal (orquestrador)
 
 ```bash
-./BIRD-TOOL-WEB-v4.sh [opções]
+./BIRD-TOOL-WEB.sh [opções]
+./BIRD-TOOL-WEB.sh --version
 ```
 
-O `BIRD-TOOL-WEB-v4.sh` concentra os **laços** de execução (antes espalhados nos
+O `BIRD-TOOL-WEB.sh` concentra os **laços** de execução (antes espalhados nos
 `tool-*.sh`): ele percorre os alvos e chama cada etapa. As etapas continuam
 independentes e aceitam alvo por argumento (`./tool-katana.sh alvo.example`).
 
@@ -181,19 +202,19 @@ Antes de começar, o orquestrador faz um **preflight**:
 Opções:
 
 ```bash
-./BIRD-TOOL-WEB-v4.sh --with-ai            # já ativa a IA
-./BIRD-TOOL-WEB-v4.sh --no-ai              # sem IA (e limpa a coleta temporária)
-./BIRD-TOOL-WEB-v4.sh --remake-dashboard   # só regenera o HTML
-./BIRD-TOOL-WEB-v4.sh --rediscover-dns     # refaz descoberta/validação de subdomínios
-./BIRD-TOOL-WEB-v4.sh --dns-wordlist F     # wordlist do brute-force DNS
-./BIRD-TOOL-WEB-v4.sh --redo-ai            # refaz a análise IA (primeiro plano)
-./BIRD-TOOL-WEB-v4.sh --redo-shodan        # descarta cache do Shodan e regera o HTML
-./BIRD-TOOL-WEB-v4.sh --shodan-token TOKEN # token do Shodan nesta execução
-./BIRD-TOOL-WEB-v4.sh --no-prompt          # sem perguntas (padrões)
-./BIRD-TOOL-WEB-v4.sh --skip-checks        # sem verificação/instalação
-./BIRD-TOOL-WEB-v4.sh --screenshot-limite 20
-./BIRD-TOOL-WEB-v4.sh --no-nuclei --no-webchecks
-./BIRD-TOOL-WEB-v4.sh --no-cache      # ignora o cache incremental (igual a --force)
+./BIRD-TOOL-WEB.sh --with-ai            # já ativa a IA
+./BIRD-TOOL-WEB.sh --no-ai              # sem IA (e limpa a coleta temporária)
+./BIRD-TOOL-WEB.sh --remake-dashboard   # só regenera o HTML
+./BIRD-TOOL-WEB.sh --rediscover-dns     # refaz descoberta/validação de subdomínios
+./BIRD-TOOL-WEB.sh --dns-wordlist F     # wordlist do brute-force DNS
+./BIRD-TOOL-WEB.sh --redo-ai            # refaz a análise IA (primeiro plano)
+./BIRD-TOOL-WEB.sh --redo-shodan        # descarta cache do Shodan e regera o HTML
+./BIRD-TOOL-WEB.sh --shodan-token TOKEN # token do Shodan nesta execução
+./BIRD-TOOL-WEB.sh --no-prompt          # sem perguntas (padrões)
+./BIRD-TOOL-WEB.sh --skip-checks        # sem verificação/instalação
+./BIRD-TOOL-WEB.sh --screenshot-limite 20
+./BIRD-TOOL-WEB.sh --no-nuclei --no-webchecks
+./BIRD-TOOL-WEB.sh --no-cache      # ignora o cache incremental (igual a --force)
 ```
 
 Quando a IA é ativada, o relatório HTML já fica pronto antes dela terminar. Depois que a IA concluir, basta atualizar a página para liberar e preencher o menu `IA Findings`.

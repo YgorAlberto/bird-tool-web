@@ -7,6 +7,8 @@
 # Análise baseada em regras — não requer Ollama/LLM
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOL_VERSION=$(head -n 1 "${SCRIPT_DIR}/VERSION" 2>/dev/null | tr -d '[:space:]')
+[[ "$TOOL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || TOOL_VERSION="4.0.0.0"
 OUT_DIR="${SCRIPT_DIR}/OUT-WEB-BIRD"
 DASHBOARD_DIR="${SCRIPT_DIR}/dashboard"
 ASSETS_DIR="${DASHBOARD_DIR}/assets"
@@ -70,7 +72,7 @@ build_scope() {
     PRIMARY_DOMAIN=$(head -n 1 "$SCOPE_DOMAINS_FILE")
     if [[ -z "$PRIMARY_DOMAIN" ]]; then
         log_error "Escopo vazio: nenhum domínio em OUT-WEB-BIRD/.current-scope, target.txt ou pastas de alvo."
-        log_error "Rode o fluxo (./BIRD-TOOL-WEB-v4.sh) ou preencha target.txt antes de gerar o relatório."
+        log_error "Rode o fluxo (./BIRD-TOOL-WEB.sh) ou preencha target.txt antes de gerar o relatório."
         exit 1
     fi
     [[ $(wc -l < "$SCOPE_DOMAINS_FILE" | tr -d ' ') -gt 1 ]] && PRIMARY_DOMAIN="MULTI-SCOPE"
@@ -677,7 +679,7 @@ generate_nav() {
     <script src="assets/ai-status.js"></script>
     <nav>
         <div class="container">
-            <h1>W-BRID <span>— ${PRIMARY_DOMAIN:-ESCOPO}</span></h1>
+            <h1>W-BRID <span>— ${PRIMARY_DOMAIN:-ESCOPO}</span> <small style="color:#64748b;font-size:.62rem;font-weight:400">v${TOOL_VERSION}</small></h1>
             <div class="nav-links">
                 <a href="index.html" $([ "$current" = "index" ] && echo 'class="active"')>Dashboard</a>
                 <a href="subdomains.html" $([ "$current" = "subdomains" ] && echo 'class="active"')>Subdomínios</a>

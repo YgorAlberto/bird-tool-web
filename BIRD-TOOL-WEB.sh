@@ -6,13 +6,23 @@
 #  em seu próprio script (harvest, craftjs, IA, dashboard, enumeração), que
 #  pode ser chamado isoladamente para um alvo específico.
 #
-#  Uso: ./BIRD-TOOL-WEB-v4.sh [opções]
-#       ./BIRD-TOOL-WEB-v4.sh --help
+#  Uso: ./BIRD-TOOL-WEB.sh [opções]
+#       ./BIRD-TOOL-WEB.sh --help
+#       ./BIRD-TOOL-WEB.sh --version
 # ═══════════════════════════════════════════════════════════════════════════
 set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR" || exit 1
+
+# Versão da ferramenta: 4 dígitos (A.B.C.D) em VERSION.
+#   A = mudança significativa/complexa   B = nova etapa/feature
+#   C = melhoria incremental             D = correção/ajuste básico
+TOOL_VERSION=$(head -n 1 VERSION 2>/dev/null | tr -d '[:space:]')
+if ! [[ "$TOOL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    TOOL_VERSION="4.0.0.0"
+fi
+export TOOL_VERSION
 
 # ─── padrões ───────────────────────────────────────────────────────────────
 DNS_WORDLIST_DEFAULT="/usr/share/seclists/Discovery/DNS/subdomains-top1million-110000.txt"
@@ -40,11 +50,11 @@ err()  { echo "${C_R}[ERRO]${C_N} $*" >&2; }
 
 # ─── ajuda ─────────────────────────────────────────────────────────────────
 usage() {
-    cat <<'EOF'
-BIRD TOOL WEB — orquestrador
+    cat <<EOF
+BIRD TOOL WEB ${TOOL_VERSION} — orquestrador
 
 Fluxo completo:
-  ./BIRD-TOOL-WEB-v4.sh
+  ./BIRD-TOOL-WEB.sh
 
 Opções:
   --with-ai                 já ativa a análise IA em segundo plano
@@ -58,6 +68,7 @@ Opções:
   --no-prompt               não faz perguntas (usa os padrões)
   --skip-checks             não verifica dependências nem oferece instalação
   --no-browser              não abre o dashboard no navegador
+  --version                 mostra a versão da ferramenta (4 dígitos)
   --screenshot-limite N     máximo de screenshots no enriquecimento (0 desliga)
   --no-nuclei               não executa o Nuclei (mesmo se instalado)
   --no-webchecks            não executa as checagens CORS/redirect/OAuth
@@ -68,6 +79,12 @@ Opções:
 Variáveis: BIRD_AI_ENABLED, BIRD_SCOPE_DOMAIN, BIRD_HARVEST_BASE,
            BIRD_FUZZ_LIMIT, BIRD_DNS_WORDLIST, SHODAN_API_KEY
 EOF
+}
+
+show_version() {
+    echo "BIRD-TOOL-WEB ${TOOL_VERSION}"
+    echo "  arquivo:  ./BIRD-TOOL-WEB.sh"
+    echo "  formato:  A.B.C.D  (A = mudança significativa · B = nova etapa · C = melhoria · D = correção básica)"
 }
 
 # ─── argumentos ────────────────────────────────────────────────────────────
@@ -89,6 +106,7 @@ while [[ $# -gt 0 ]]; do
         --skip-checks)      SKIP_CHECKS=1; shift ;;
         --no-browser)       OPEN_BROWSER=0; shift ;;
         -h|--help)          usage; exit 0 ;;
+        -V|--version)       show_version; exit 0 ;;
         *)                  warn "opção desconhecida: $1 (use --help)"; shift ;;
     esac
 done
@@ -101,7 +119,7 @@ show_banner() {
     echo "║                 BIRD TOOL WEB                       ║"
     echo "║            Pentest Automation Suite                ║"
     echo "╚════════════════════════════════════════════════════╝"
-    echo "  🤖 IA: ${AI_MODE}   ·   escopo: ${BIRD_SCOPE_DOMAIN:-?}"
+    echo "  BIRD-TOOL-WEB v${TOOL_VERSION}   ·   IA: ${AI_MODE}   ·   escopo: ${BIRD_SCOPE_DOMAIN:-?}"
     echo ""
 }
 
