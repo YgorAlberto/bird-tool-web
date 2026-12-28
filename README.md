@@ -36,6 +36,7 @@ saídas geradas versionadas (ver `.gitignore`).
 | `tool-bird-craftjs.sh` + `tool-bird-craftjs-v2.py` | análise estática de rotas/links (motor rota-first) |
 | `tool-bird-final-findings.sh` + `bird-final-findings.py` | checagens HTTP/TLS/headers/métodos |
 | `tool-web-dashboard.sh` | gera o relatório HTML |
+| `bird-enrich.py` | enriquece URLs com status HTTP, tamanho, favicon e screenshot |
 | `tool-web-ai-analysis.sh` + `bird-ai-analysis.py` | análise IA em segundo plano |
 | `status.sh` | monitor do fluxo em terminal separado (`./status.sh 5`) |
 | `tests/` | teste de fumaça e fixtures locais |
@@ -113,7 +114,9 @@ Duas fases trabalham juntas e escrevem na mesma lista (`target-full.txt`):
 1. `parsing-domains.sh` — varre `OUT-WEB-BIRD/` e consulta o **crt.name** (com fallback
    crt.sh);
 2. `tool-bird-subdomains.sh` — busca **dnsdumpster** (fluxo CSRF; fallback HostSearch),
-   repete CT e roda **brute-force** de até 1000 rótulos, incluindo:
+   repete CT, roda **brute-force** de até 1000 rótulos e **gobuster dns** com
+   `/usr/share/seclists/Discovery/DNS/subdomains-top1million-110000.txt` no apex e
+   nos subdomínios já encontrados (limite `BIRD_GOBUSTER_HOST_LIMIT`, padrão 10), incluindo:
 
 ```text
 staging, hml, dev, prd, prod, homolog, homologacao, qa, uat, preprod, beta,
@@ -150,16 +153,41 @@ Rode manualmente:
 ./tool-bird-subdomains.sh
 ```
 
-## Script principal
+## Script principal (orquestrador)
 
 ```bash
-./BIRD-TOOL-WEB-v4.sh
+./BIRD-TOOL-WEB-v4.sh [opções]
 ```
 
-Durante a execução, o script pergunta:
+O `BIRD-TOOL-WEB-v4.sh` concentra os **laços** de execução (antes espalhados nos
+`tool-*.sh`): ele percorre os alvos e chama cada etapa. As etapas continuam
+independentes e aceitam alvo por argumento (`./tool-katana.sh alvo.example`).
 
-- se deve instalar/atualizar dependências;
-- se deve ativar a análise IA em segundo plano após o relatório normal.
+Antes de começar, o orquestrador faz um **preflight**:
+
+- verifica cada ferramenta (assetfinder, subfinder, sublist3r, urlfinder, hakrawler,
+  waybackurls, gau, katana, dnsenum, dnsrecon, fierce, gobuster, nmap, jq, curl, wget);
+  para cada ausente mostra o comando de instalação e oferece **repetir a verificação**;
+- verifica a **wordlist de DNS** (seclists) e oferece caminho alternativo ou instalação;
+- verifica o **token do Shodan** e oferece colar o token nesta execução ou gravar
+  (`~/.shodan-api` / `~/.bashrc`);
+- pergunta se a **análise IA** deve rodar em segundo plano.
+
+Opções:
+
+```bash
+./BIRD-TOOL-WEB-v4.sh --with-ai            # já ativa a IA
+./BIRD-TOOL-WEB-v4.sh --no-ai              # sem IA (e limpa a coleta temporária)
+./BIRD-TOOL-WEB-v4.sh --remake-dashboard   # só regenera o HTML
+./BIRD-TOOL-WEB-v4.sh --rediscover-dns     # refaz descoberta/validação de subdomínios
+./BIRD-TOOL-WEB-v4.sh --dns-wordlist F     # wordlist do brute-force DNS
+./BIRD-TOOL-WEB-v4.sh --redo-ai            # refaz a análise IA (primeiro plano)
+./BIRD-TOOL-WEB-v4.sh --redo-shodan        # descarta cache do Shodan e regera o HTML
+./BIRD-TOOL-WEB-v4.sh --shodan-token TOKEN # token do Shodan nesta execução
+./BIRD-TOOL-WEB-v4.sh --no-prompt          # sem perguntas (padrões)
+./BIRD-TOOL-WEB-v4.sh --skip-checks        # sem verificação/instalação
+./BIRD-TOOL-WEB-v4.sh --screenshot-limite 20
+```
 
 Quando a IA é ativada, o relatório HTML já fica pronto antes dela terminar. Depois que a IA concluir, basta atualizar a página para liberar e preencher o menu `IA Findings`.
 
@@ -200,6 +228,23 @@ O título da página e o cabeçalho exibem dinamicamente:
 ```text
 W-BRID - DOMÍNIO
 ```
+
+### Enriquecimento (status, tamanho, favicon, screenshot)
+
+`bird-enrich.py` consulta cada URL dos relatórios (Bird-Craft e IA) e grava:
+
+```text
+dashboard/assets/enrich.js      url -> {status, size, type, favicon, shot}
+dashboard/assets/favicons/*     favicon de cada host
+dashboard/assets/shots/*        screenshot (Playwright/Chromium, quando disponível)
+OUT-WEB-BIRD/<escopo>/<escopo>-enrich.json
+```
+
+As tabelas **Bird-Craft** e **Endpoints de API** ganham as colunas **HTTP**,
+**Tamanho**, **Print** (miniatura que abre em modal) e o favicon do host.
+Filtros de coluna: HTTP (2xx/3xx/4xx/5xx), tamanho mínimo/máximo, tipo
+(API/EMAIL/ROTA/Token) e ordenação por caminho (↕ no cabeçalho). O screenshot usa
+o Playwright; sem ele o enriquecimento segue com status, tamanho e favicon.
 
 ### Interação
 

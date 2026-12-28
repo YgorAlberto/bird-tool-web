@@ -5,10 +5,15 @@
 # target-full.txt para a validação e a segunda rodada do fluxo.
 scope="${BIRD_SCOPE_DOMAIN:-$(head -n 1 target.txt 2>/dev/null | sed -E 's#^[A-Za-z][A-Za-z0-9+.-]*://##; s#/.*$##; s#:.*$##' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')}"
 [ -z "$scope" ] && { echo "[ERRO] sem escopo (target.txt vazio)" >&2; exit 1; }
+# alvo posicional opcional (o MAIN passa o alvo)
+if [[ $# -gt 0 && "$1" != -* ]]; then scope="$1"; shift; fi
 extra=()
 [[ "${BIRD_SUB_CRT:-1}" == "0" ]] && extra+=(--no-crt)
 [[ "${BIRD_SUB_DNSDUMPSTER:-1}" == "0" ]] && extra+=(--no-dnsdumpster)
 [[ "${BIRD_SUB_BRUTE:-1}" == "0" ]] && extra+=(--no-brute)
+[[ "${BIRD_SUB_GOBUSTER:-1}" == "0" ]] && extra+=(--no-gobuster)
+WL="${BIRD_DNS_WORDLIST:-/usr/share/seclists/Discovery/DNS/subdomains-top1million-110000.txt}"
+[[ -n "$WL" ]] && extra+=(--gobuster-wordlist "$WL")
 python3 bird-subdomains.py \
     --scope-domain "$scope" \
     --out-dir OUT-WEB-BIRD \

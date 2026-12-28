@@ -16,10 +16,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import re
+import shutil
 import socket
+import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -33,7 +37,8 @@ except ImportError:
     print("[ERRO] Instale a dependência: pip install requests", file=sys.stderr)
     raise SystemExit(1)
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+GOBUSTER_WORDLIST_DEFAULT = "/usr/share/seclists/Discovery/DNS/subdomains-top1million-110000.txt"
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
 # Rótulos de ambiente mais usados (o usuário pediu explicitamente staging/hml/dev/prd/prod)
@@ -272,6 +277,48 @@ def from_hostsearch(scope: str, timeout: float, session: requests.Session) -> se
 
 
 # ---------------------------------------------------------------------------
+# gobuster DNS (wordlist)
+# ---------------------------------------------------------------------------
+def from_gobuster(scope: str, hosts: list[str], wordlist: str, threads: int,
+                  timeout: float, host_limit: int = 10) -> set[str]:
+    """Fuzzing de DNS com gobuster no apex e nos subdomínios já encontrados."""
+    found: set[str] = set()
+    binary = shutil.which("gobuster")
+    if not binary or not wordlist or not Path(wordlist).is_file():
+        return found
+    targets = [scope] + [h for h in hosts if h != scope][: max(0, host_limit)]
+    pattern = re.compile(r"(?:Found:\s*)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]+)+)", re.I)
+    for index, target in enumerate(targets, 1):
+        print(f"    gobuster dns {index}/{len(targets)}: {target}", flush=True)
+        tmp = Path(tempfile.mkstemp(prefix="bird-gobuster-", suffix=".txt")[1])
+        command = [
+            binary, "dns", "-d", target, "-w", str(wordlist),
+            "-t", str(max(1, min(threads, 100))), "--timeout",
+            f"{max(1, int(timeout))}s", "-q", "-o", str(tmp),
+        ]
+        try:
+            subprocess.run(command, capture_output=True, text=True,
+                           timeout=max(60.0, timeout * 40))
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            continue
+        try:
+            for line in tmp.read_text(encoding="utf-8", errors="replace").splitlines():
+                match = pattern.search(line)
+                if match:
+                    host = normalize_host(match.group(1))
+                    if host and in_scope(host, scope):
+                        found.add(host)
+        except OSError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
+    return found
+
+
+# ---------------------------------------------------------------------------
 # Resolução DNS + brute-force
 # ---------------------------------------------------------------------------
 def resolves(host: str) -> set[str]:
@@ -432,6 +479,14 @@ def collect_sources(args) -> tuple[dict[str, set[str]], list[str]]:
         sources["brute"] = set(brute)
         print(f"    {len(brute)} host(s) resolvido(s)", flush=True)
 
+    if not args.no_gobuster:
+        wordlist = args.gobuster_wordlist or GOBUSTER_WORDLIST_DEFAULT
+        known = sorted(set().union(*sources.values()))
+        print(f"[*] gobuster dns (wordlist {wordlist})", flush=True)
+        found = from_gobuster(scope, known, wordlist, args.threads, args.timeout, args.gobuster_host_limit)
+        sources["gobuster"] = found
+        print(f"    {len(found)} host(s)", flush=True)
+
     return sources, sorted(labels if not args.no_brute else [])
 
 
@@ -448,6 +503,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-crt", action="store_true")
     parser.add_argument("--no-dnsdumpster", action="store_true")
     parser.add_argument("--no-brute", action="store_true")
+    parser.add_argument("--gobuster-wordlist", default=os.environ.get("BIRD_DNS_WORDLIST", GOBUSTER_WORDLIST_DEFAULT))
+    parser.add_argument("--gobuster-host-limit", type=int, default=int(os.environ.get("BIRD_GOBUSTER_HOST_LIMIT", "10")))
+    parser.add_argument("--no-gobuster", action="store_true")
     args = parser.parse_args(argv)
 
     scope = (args.scope_domain or "").strip().lower()

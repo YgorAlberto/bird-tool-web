@@ -1,7 +1,11 @@
 #!/bin/bash
 # Bird-CraftJS: análise estática. Prefere o material do Bird-Harvest (arquivos
 # baixados/clonados com a URL de origem); sem harvest, cai para a lista de URLs.
-for target in $(cat target.txt); do
+# alvos podem vir por argumento (o BIRD MAIN orquestra); sem argumento usa target.txt
+targets=("$@")
+[[ ${#targets[@]} -eq 0 ]] && mapfile -t targets < <(cat target.txt 2>/dev/null)
+
+for target in "${targets[@]}"; do
     [[ -z "$target" ]] && continue
     dir="OUT-WEB-BIRD/$target"
     mkdir -p "$dir"

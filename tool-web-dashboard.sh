@@ -562,6 +562,17 @@ function wbCopyFallback(value,done){
     try{document.execCommand('copy');done();}catch(e){}
     document.body.removeChild(ta);
 }
+function shot(src){
+    let m=document.getElementById('shotModal');
+    if(!m){
+        m=document.createElement('div');m.id='shotModal';m.className='modal-overlay';
+        m.style.cssText='display:none;position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:9999;align-items:center;justify-content:center';
+        m.onclick=e=>{if(e.target===m)m.style.display='none'};
+        m.innerHTML='<div style="background:#1e293b;border:1px solid #334155;border-radius:8px;padding:12px;max-width:92vw;max-height:92vh"><button onclick="this.closest(\'div\').parentElement.style.display=\'none\'" style="float:right;background:none;border:none;color:#94a3b8;font-size:1.2rem;cursor:pointer">&times;</button><img id="shotImg" style="max-width:88vw;max-height:84vh;border-radius:6px;display:block"></div>';
+        document.body.appendChild(m);
+    }
+    document.getElementById('shotImg').src=src; m.style.display='flex'; return false;
+}
 function initCopy(){
     document.addEventListener('click',ev=>{
         const el=ev.target.closest('[data-copy],[data-copy-url]');
@@ -793,6 +804,7 @@ $(generate_nav "subdomains")
     </div>
     <div class="filter-bar" style="align-items:center">
         <button class="export-btn" onclick="wbCopyScan('nmap')" title="nmap -sS -p- --open -Pn em todos os IPs">📋 nmap (todos os IPs)</button>
+        <button class="export-btn" onclick="wbCopyScan('nmap_open')" title="nmap só nas portas vistas no InternetDB/Shodan">📋 nmap (portas encontradas)</button>
         <button class="export-btn" onclick="wbCopyScan('ips')" title="lista de IPs">📋 IPs</button>
         <button class="export-btn" onclick="wbCopyScan('subs')" title="lista de subdomínios">📋 Subdomínios</button>
         <button class="export-btn" onclick="wbCopyScan('ports')" title="portas encontradas">📋 Portas</button>
@@ -1034,12 +1046,16 @@ try:
     ports = sorted({int(x) for x in ports_file.read_text(encoding="utf-8", errors="replace").split() if x.isdigit()})
 except OSError:
     pass
+ip_list = " ".join(sorted(ips))
+port_list = ",".join(str(p) for p in ports)
 data = {
     "ips": sorted(ips),
     "subs": sorted(subs),
     "ports": ports,
-    "nmap": ("nmap -sS -p- --open -Pn " + " ".join(sorted(ips))) if ips else "",
-    "nmap_file": "nmap -sS -p- --open -Pn -iL ips.txt -oA nmap-full",
+    "nmap": (f"nmap -sS -p- --open -Pn {ip_list} -oN nmap-ss-allp-all-ips") if ips else "",
+    "nmap_open": (f"nmap -sS --open -Pn -p {port_list} {ip_list} -oN nmap-ss-open-ports-hosts-ips")
+                 if (ips and ports) else "",
+    "nmap_file": "nmap -sS -p- --open -Pn -iL ips.txt -oN nmap-ss-allp-all-ips",
 }
 out = pathlib.Path(os.environ.get("DASHBOARD_DIR", "dashboard")) / "assets"
 out.mkdir(parents=True, exist_ok=True)
@@ -1075,7 +1091,7 @@ print('</div></div>')
 
     cat >> "${DASHBOARD_DIR}/subdomains.html" <<'EOFHTML'
 </div><script src="assets/ai-data.js"></script><script src="assets/scan-data.js"></script><script src="assets/script.js"></script><script>
-function wbCopyScan(key){const d=window.WBRID_SCAN_DATA||{};const v=key==='nmap'?(d.nmap||''):(Array.isArray(d[key])?d[key].join('\n'):'');if(v)wbCopy(v);}
+function wbCopyScan(key){const d=window.WBRID_SCAN_DATA||{};const v=(key==='nmap')?(d.nmap||''):(key==='nmap_open')?(d.nmap_open||''):(Array.isArray(d[key])?d[key].join('\n'):'');if(v)wbCopy(v);}
 document.addEventListener('DOMContentLoaded',()=>{const data=window.WBRID_AI_DATA||{},rows=Array.isArray(data.infrastructure)?data.infrastructure:[],byHost={};rows.forEach(item=>{const host=String(item.host||'').toLowerCase();if(host)(byHost[host]||(byHost[host]=[])).push(item)});document.querySelectorAll('.ai-infra-cell').forEach(cell=>{const items=byHost[String(cell.dataset.host||'').toLowerCase()]||[];cell.textContent='';if(!items.length){cell.textContent=data.status==='ready'?'—':'aguardando IA';return}items.slice(0,4).forEach(item=>{const line=document.createElement('div'),provider=document.createElement('strong'),detail=document.createElement('small');provider.textContent=item.provider||'Provedor detectado';detail.textContent=`${item.type||''}${item.ip?' · '+item.ip:''}`;detail.style.display='block';detail.style.color='#64748b';line.append(provider,detail);line.title=item.evidence||'';line.style.marginBottom='.35rem';cell.appendChild(line)})})});
 </script></body></html>
 EOFHTML
@@ -1175,8 +1191,12 @@ total_count = sum(v['count'] for v in groups.values())
 print(f'<div class=\"container\">')
 print(f'<div class=\"card\"><h2>Bird-CraftJS</h2>')
 print(f'<p>Total: <strong>{total_count}</strong> achados • <strong>{unique_count}</strong> únicos (agrupados por conteúdo)</p></div>')
-print('<div class=\"filter-bar\"><input type=\"text\" id=\"searchInput\" placeholder=\"🔍 Buscar...\"><input type=\"text\" id=\"excludeInput\" placeholder=\"🚫 Excluir termos (vírgula, case-sensitive)\" style=\"border-color:rgba(248,113,113,0.35)\"><button class=\"export-btn\" onclick=\"exportCSV()\">📄 CSV</button><button class=\"export-btn\" onclick=\"exportJSON()\">📋 JSON</button></div>')
-print('<div class=\"table-container craft-wrap\"><table class=\"craft-table\"><thead><tr><th>#</th><th>Título</th><th>Dado</th><th>Qtd</th><th>Fontes</th></tr></thead><tbody>')
+print('<div class=\"filter-bar\"><input type=\"text\" id=\"searchInput\" placeholder=\"🔍 Buscar...\"><input type=\"text\" id=\"excludeInput\" placeholder=\"🚫 Excluir termos (vírgula, case-sensitive)\" style=\"border-color:rgba(248,113,113,0.35)\">')
+print('<select id=\"fStatus\"><option value=\"\">HTTP (todos)</option><option value=\"2\">2xx</option><option value=\"3\">3xx</option><option value=\"4\">4xx</option><option value=\"5\">5xx</option></select>')
+print('<input type=\"number\" id=\"fMin\" placeholder=\"tamanho ≥\" style=\"width:110px\"><input type=\"number\" id=\"fMax\" placeholder=\"tamanho ≤\" style=\"width:110px\">')
+print('<select id=\"fType\"><option value=\"\">Tipo (todos)</option><option value=\"ENDPOINT\">API/Endpoint</option><option value=\"EMAIL\">Email</option><option value=\"ROTA\">Rota/Link</option><option value=\"JWT\">Token</option></select>')
+print('<button class=\"export-btn\" onclick=\"exportCSV()\">📄 CSV</button><button class=\"export-btn\" onclick=\"exportJSON()\">📋 JSON</button></div>')
+print('<div class=\"table-container craft-wrap\"><table class=\"craft-table\"><thead><tr><th>#</th><th>Título</th><th>Dado <button class=\"export-btn\" style=\"padding:.05rem .3rem;font-size:.65rem\" onclick=\"craftSort(1)\" title=\"ordenar caminho\">↕</button></th><th>Qtd</th><th>HTTP</th><th>Tamanho</th><th>Print</th><th>Fontes</th></tr></thead><tbody>')
 
 modals = []
 for idx, ((titulo, dado), info) in enumerate(sorted_groups, 1):
@@ -1198,10 +1218,13 @@ for idx, ((titulo, dado), info) in enumerate(sorted_groups, 1):
             composed = ''
     d_attr = h.escape(dado, quote=True)
     composed_btn = f'<button class=\"src-btn\" data-copy-url=\"{h.escape(composed, quote=True)}\" title=\"copiar URL completa\">🌐</button>' if composed else ''
-    print(f'<tr><td>{idx}</td><td><strong>{t_esc}</strong></td><td class=\"craft-data\" data-copy=\"{d_attr}\" title=\"clique para copiar\"><code style=\"color:#fca5a5\">{d_esc}</code></td>')
+    probe_url = composed or (dado if str(dado).startswith(('http://', 'https://')) else '')
+    url_attr = h.escape(probe_url, quote=True)
+    print(f'<tr data-url=\"{url_attr}\" data-dado=\"{d_attr}\"><td>{idx}</td><td><strong>{t_esc}</strong></td><td class=\"craft-data\" data-copy=\"{d_attr}\" title=\"clique para copiar\"><code style=\"color:#fca5a5\">{d_esc}</code></td>')
     print(f'<td><span class=\"count-badge {cnt_class}\">{cnt}×</span></td>')
+    print(f'<td class=\"http-cell\">—</td><td class=\"size-cell\">—</td><td class=\"shot-cell\">—</td>')
     print(f'<td><button class=\"src-btn\" data-copy=\"{d_attr}\" title=\"copiar rota\">📋</button>{composed_btn}<button class=\"src-btn\" onclick=\"document.getElementById(\\'{modal_id}\\').classList.add(\\'active\\')\">')
-    print(f'🔗 {len(urls)} fonte{\"s\" if len(urls)!=1 else \"\"}</button></td></tr>')
+    print(f'🔗 {len(urls)} fonte{\"s\" if len(urls)!=1 else \"\"} </button></td></tr>')
 
     # Collect modal HTML to render OUTSIDE the table
     urls_html = ''.join([f'<a href=\"{h.escape(u)}\" target=\"_blank\">{h.escape(u)}</a>' for u in urls])
@@ -1221,9 +1244,51 @@ for m in modals:
 
 print('</div>')
 
-# Modal CSS is in head already, no extra JS needed — modals use onclick inline
-print('<script src=\"assets/script.js\"></script></body></html>')
+print('<script src=\"assets/script.js\"></script>')
 " >> "${DASHBOARD_DIR}/brid-craftjs.html"
+    cat >> "${DASHBOARD_DIR}/brid-craftjs.html" <<'EOFENRICH'
+<script src="assets/enrich.js"></script>
+<script>
+(function(){
+  const E=window.WBRID_ENRICH||{};
+  const rows=[...document.querySelectorAll('.craft-table tbody tr')];
+  let sortDir=0;
+  function fmt(n){return n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':String(n||0)}
+  function apply(){
+    const st=(document.getElementById('fStatus')||{}).value||'';
+    const min=parseInt((document.getElementById('fMin')||{}).value||'0',10)||0;
+    const max=parseInt((document.getElementById('fMax')||{}).value||'0',10)||0;
+    const type=(document.getElementById('fType')||{}).value||'';
+    rows.forEach(r=>{
+      const d=E[r.dataset.url]||{},s=Number(d.status||0),sz=Number(d.size||0);
+      r.dataset.status=s; r.dataset.size=sz;
+      r.querySelector('.http-cell').innerHTML=s?(s<400?`<span style="color:#4ade80">${s}</span>`:`<span style="color:#f87171">${s}</span>`):'<span style="color:#64748b">—</span>';
+      r.querySelector('.size-cell').textContent=s?fmt(sz):'—';
+      const sc=r.querySelector('.shot-cell');
+      sc.innerHTML=d.shot?`<a href="#" onclick="return shot('${d.shot}')"><img src="${d.shot}" style="width:54px;border-radius:4px;border:1px solid #334155"></a>`:'—';
+      const okType=!type||(r.querySelector('td:nth-child(2) strong')||{textContent:''}).textContent.toUpperCase().includes(type);
+      r.style.display=(!st||String(s).startsWith(st))&&(!min||sz>=min)&&(!max||sz<=max)&&okType?'':'none';
+    });
+  }
+  window.shot=function(src){
+    let m=document.getElementById('shotModal');
+    if(!m){m=document.createElement('div');m.id='shotModal';m.className='modal-overlay';m.onclick=e=>{if(e.target===m)m.classList.remove('active')};
+      m.innerHTML='<div class="modal-box" style="max-width:900px"><button class="modal-close" onclick="this.closest(\'.modal-overlay\').classList.remove(\'active\')">&times;</button><img id="shotImg" style="max-width:100%;border-radius:6px"></div>';
+      document.body.appendChild(m);
+    }
+    document.getElementById('shotImg').src=src; m.classList.add('active'); return false;
+  };
+  window.craftSort=function(){
+    sortDir=sortDir===1?-1:1;
+    const tb=document.querySelector('.craft-table tbody');
+    rows.sort((a,b)=>sortDir*a.dataset.dado.localeCompare(b.dataset.dado)).forEach(r=>tb.appendChild(r));
+    apply();
+  };
+  document.querySelectorAll('#fStatus,#fMin,#fMax,#fType').forEach(el=>el.addEventListener('input',apply));
+  apply();
+})();
+</script></body></html>
+EOFENRICH
 }
 
 # ============================================
@@ -1605,10 +1670,10 @@ generate_ai_assets() {
     cat > "${DASHBOARD_DIR}/ai-findings.html" <<EOFHTML
 <!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>${REPORT_TITLE}</title><link rel="stylesheet" href="assets/style.css"></head><body>
 $(generate_nav "ai")
-<main class="container"><section class="card hero-card"><span class="eyebrow">análise complementar</span><h2>IA Findings</h2><p>Correlação dos outputs, JavaScript em escopo e validações de conteúdo.</p><div id="aiCoverage" class="scope-meta"></div></section><section id="aiFilesSection" class="card" hidden><span class="eyebrow">infra + leitura profunda, agrupadas por subdomínio</span><h3>Infra e sinais por subdomínio</h3><div id="aiFilesSummary" class="scope-meta"></div><div class="filter-bar"><input id="aiFilesSearch" type="search" placeholder="Buscar arquivo, tecnologia, tema ou sinal..."><select id="aiFilesRisk"><option value="">Todos os riscos</option><option value="critico">Crítico</option><option value="alto">Alto</option><option value="medio">Médio</option><option value="baixo">Baixo</option><option value="informativo">Informativo</option></select><span id="aiFilesCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Subdomínio</th><th>Infra (WAF/CDN/Cloud)</th><th>Tecnologias</th><th>Sinais</th><th>Risco</th><th>Arquivos · endpoints</th></tr></thead><tbody id="aiFilesBody"></tbody></table></div><div class="filter-bar"><button id="aiFilesPrev" class="export-btn" type="button">Anterior</button><span id="aiFilesPage" class="scope-pill"></span><button id="aiFilesNext" class="export-btn" type="button">Próxima</button></div></section><section id="aiInfraSection" class="card" hidden><span class="eyebrow">infraestrutura detectada</span><h3>WAF, CDN e Cloud</h3><div class="filter-bar"><input id="aiInfraSearch" type="search" placeholder="Buscar host, provedor ou tipo..."><span id="aiInfraCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Host</th><th>Provedor</th><th>Tipo</th><th>Evidência</th></tr></thead><tbody id="aiInfraBody"></tbody></table></div><div class="filter-bar"><button id="aiInfraPrev" class="export-btn" type="button">Anterior</button><span id="aiInfraPage" class="scope-pill"></span><button id="aiInfraNext" class="export-btn" type="button">Próxima</button></div></section><section id="aiTechSection" class="card" hidden><span class="eyebrow">fingerprint validado</span><h3>Tecnologias e versões</h3><div class="filter-bar"><input id="aiTechSearch" type="search" placeholder="Buscar host, tecnologia ou versão..."><span id="aiTechCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Host</th><th>Tecnologia</th><th>Versão</th><th>Encontrado em</th></tr></thead><tbody id="aiTechBody"></tbody></table></div></section><section id="aiApiSection" class="card" hidden><span class="eyebrow">inventário correlacionado</span><h3>Endpoints de API</h3><div class="filter-bar"><input id="aiApiSearch" type="search" placeholder="Buscar método, endpoint ou fonte..."><input id="aiApiExclude" type="search" placeholder="Excluir termos (vírgula, case-sensitive)" style="border-color:rgba(248,113,113,0.35)"><span id="aiApiCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Método</th><th>Endpoint completo</th><th>Encontrado em</th></tr></thead><tbody id="aiApiBody"></tbody></table></div><div class="filter-bar"><button id="aiApiPrev" class="export-btn" type="button">Anterior</button><span id="aiApiPage" class="scope-pill"></span><button id="aiApiNext" class="export-btn" type="button">Próxima</button></div></section><div class="filter-bar"><input id="aiSearch" type="search" placeholder="Buscar achados da IA..."><input id="aiExclude" type="search" placeholder="Excluir termos (vírgula, case-sensitive)" style="border-color:rgba(248,113,113,0.35)"><select id="aiSeverity"><option value="">Todas as severidades</option><option value="critical">Crítico</option><option value="high">Alto</option><option value="medium">Médio</option><option value="low">Baixo</option><option value="info">Informativo</option></select></div><section id="aiFindingList"><div class="empty-state">A análise ainda está em processamento. Atualize a página em alguns instantes.</div></section></main>
+<main class="container"><section class="card hero-card"><span class="eyebrow">análise complementar</span><h2>IA Findings</h2><p>Correlação dos outputs, JavaScript em escopo e validações de conteúdo.</p><div id="aiCoverage" class="scope-meta"></div></section><section id="aiFilesSection" class="card" hidden><span class="eyebrow">infra + leitura profunda, agrupadas por subdomínio</span><h3>Infra e sinais por subdomínio</h3><div id="aiFilesSummary" class="scope-meta"></div><div class="filter-bar"><input id="aiFilesSearch" type="search" placeholder="Buscar arquivo, tecnologia, tema ou sinal..."><select id="aiFilesRisk"><option value="">Todos os riscos</option><option value="critico">Crítico</option><option value="alto">Alto</option><option value="medio">Médio</option><option value="baixo">Baixo</option><option value="informativo">Informativo</option></select><span id="aiFilesCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Subdomínio</th><th>Infra (WAF/CDN/Cloud)</th><th>Tecnologias</th><th>Sinais</th><th>Risco</th><th>Arquivos · endpoints</th></tr></thead><tbody id="aiFilesBody"></tbody></table></div><div class="filter-bar"><button id="aiFilesPrev" class="export-btn" type="button">Anterior</button><span id="aiFilesPage" class="scope-pill"></span><button id="aiFilesNext" class="export-btn" type="button">Próxima</button></div></section><section id="aiInfraSection" class="card" hidden><span class="eyebrow">infraestrutura detectada</span><h3>WAF, CDN e Cloud</h3><div class="filter-bar"><input id="aiInfraSearch" type="search" placeholder="Buscar host, provedor ou tipo..."><span id="aiInfraCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Host</th><th>Provedor</th><th>Tipo</th><th>Evidência</th></tr></thead><tbody id="aiInfraBody"></tbody></table></div><div class="filter-bar"><button id="aiInfraPrev" class="export-btn" type="button">Anterior</button><span id="aiInfraPage" class="scope-pill"></span><button id="aiInfraNext" class="export-btn" type="button">Próxima</button></div></section><section id="aiTechSection" class="card" hidden><span class="eyebrow">fingerprint validado</span><h3>Tecnologias e versões</h3><div class="filter-bar"><input id="aiTechSearch" type="search" placeholder="Buscar host, tecnologia ou versão..."><span id="aiTechCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Host</th><th>Tecnologia</th><th>Versão</th><th>Encontrado em</th></tr></thead><tbody id="aiTechBody"></tbody></table></div></section><section id="aiApiSection" class="card" hidden><span class="eyebrow">inventário correlacionado</span><h3>Endpoints de API</h3><div class="filter-bar"><input id="aiApiSearch" type="search" placeholder="Buscar método, endpoint ou fonte..."><input id="aiApiExclude" type="search" placeholder="Excluir termos (vírgula, case-sensitive)" style="border-color:rgba(248,113,113,0.35)"><select id="aiApiStatus"><option value="">HTTP (todos)</option><option value="2">2xx</option><option value="3">3xx</option><option value="4">4xx</option><option value="5">5xx</option></select><input type="number" id="aiApiMin" placeholder="tamanho ≥" style="width:110px"><span id="aiApiCount" class="scope-pill"></span></div><div class="table-container"><table><thead><tr><th>Método</th><th>Endpoint completo</th><th>HTTP</th><th>Tamanho</th><th>Print</th><th>Encontrado em</th></tr></thead><tbody id="aiApiBody"></tbody></table></div><div class="filter-bar"><button id="aiApiPrev" class="export-btn" type="button">Anterior</button><span id="aiApiPage" class="scope-pill"></span><button id="aiApiNext" class="export-btn" type="button">Próxima</button></div></section><div class="filter-bar"><input id="aiSearch" type="search" placeholder="Buscar achados da IA..."><input id="aiExclude" type="search" placeholder="Excluir termos (vírgula, case-sensitive)" style="border-color:rgba(248,113,113,0.35)"><select id="aiSeverity"><option value="">Todas as severidades</option><option value="critical">Crítico</option><option value="high">Alto</option><option value="medium">Médio</option><option value="low">Baixo</option><option value="info">Informativo</option></select></div><section id="aiFindingList"><div class="empty-state">A análise ainda está em processamento. Atualize a página em alguns instantes.</div></section></main>
 EOFHTML
     cat >> "${DASHBOARD_DIR}/ai-findings.html" <<'EOFHTML'
-<script src="assets/ai-data.js"></script><script src="assets/script.js"></script><script>
+<script src="assets/ai-data.js"></script><script src="assets/enrich.js"></script><script src="assets/script.js"></script><script>
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const sourceDetails=values=>{const sources=[...new Set(Array.isArray(values)?values:[])];if(!sources.length)return '<span style="color:#64748b">—</span>';return `<details><summary>${sources.length} fonte${sources.length===1?'':'s'}</summary><div class="evidence-block">${sources.map(source=>{const safe=esc(source);return /^https?:\/\//i.test(source)?`<a href="${safe}" target="_blank" rel="noreferrer">${safe}</a>`:`<code>${safe}</code>`}).join('<br>')}</div></details>`};
 const data=window.WBRID_AI_DATA||{},list=document.getElementById('aiFindingList'),coverage=document.getElementById('aiCoverage');
@@ -1647,8 +1712,8 @@ if(data.status==='ready'){
   function composedUrl(item){const u=String(item.url||'');if(/^https?:\/\//i.test(u))return u;const host=srcHost(item);const route=String(item.route||u||'');if(!host||!route.startsWith('/'))return '';return `https://${host}${route}`}
   function copyButtons(item){const u=String(item.url||'');const composed=composedUrl(item);const clip=`<button class="src-btn" data-copy="${esc(u)}" title="copiar rota">📋</button>`;const full=(composed&&composed!==u)?`<button class="src-btn" data-copy-url="${esc(composed)}" title="copiar URL completa (${esc(composed)})">🌐</button>`:'';return `<span style="white-space:nowrap">${clip}${full}</span>`}
   function apiTarget(item){const u=String(item.url||'');const status=Number(item.status||0);const badge=status?(status<400?`<small style="color:#4ade80">HTTP ${status}</small>`:`<small style="color:#f87171">HTTP ${status}</small>`):(item.host?'<small style="color:#64748b">não testado</small>':'<small style="color:#94a3b8">rota relativa</small>');const hint=(item.host_source&&item.host_source!=='explicit')?'<br><small style="color:#94a3b8">host não determinado no código</small>':'';if(/^https?:\/\//i.test(u))return `<a class="api-endpoint-link" href="${esc(u)}" target="_blank" rel="noreferrer">${esc(u)}</a> ${badge} ${copyButtons(item)}`;return `<code>${esc(u)}</code> ${badge} ${copyButtons(item)}${item.kind?` <small style="color:#64748b">[${esc(String(item.kind))}]</small>`:''}${hint}`}
-  function renderAPI(){const q=(apiSearch.value||'').toLowerCase(),terms=wbExcludeTermsFrom(document.getElementById('aiApiExclude')),filtered=endpoints.filter(item=>{const hay=`${item.method||''} ${item.url||''} ${item.route||''} ${item.host||''} ${(item.sources||[]).join(' ')}`;return hay.toLowerCase().includes(q)&&!wbExcluded(hay,terms)}),pages=Math.max(1,Math.ceil(filtered.length/apiPageSize));apiCurrent=Math.min(apiCurrent,pages);const start=(apiCurrent-1)*apiPageSize;apiBody.innerHTML=filtered.slice(start,start+apiPageSize).map(item=>`<tr><td><code>${esc(item.method||'UNKNOWN')}</code></td><td style="overflow-wrap:anywhere">${apiTarget(item)}</td><td>${sourceDetails(item.sources)}</td></tr>`).join('')||'<tr><td colspan="3">Nenhum endpoint corresponde ao filtro.</td></tr>';apiCount.textContent=`${filtered.length.toLocaleString()} endpoint(s)`;apiPage.textContent=`Página ${apiCurrent} de ${pages}`;document.getElementById('aiApiPrev').disabled=apiCurrent<=1;document.getElementById('aiApiNext').disabled=apiCurrent>=pages}
-  if(endpoints.length){apiSection.hidden=false;renderAPI();apiSearch.addEventListener('input',()=>{apiCurrent=1;renderAPI()});document.getElementById('aiApiExclude').addEventListener('input',()=>{apiCurrent=1;renderAPI()});document.getElementById('aiApiPrev').addEventListener('click',()=>{apiCurrent--;renderAPI()});document.getElementById('aiApiNext').addEventListener('click',()=>{apiCurrent++;renderAPI()})}
+  function renderAPI(){const q=(apiSearch.value||'').toLowerCase(),terms=wbExcludeTermsFrom(document.getElementById('aiApiExclude')),st=(document.getElementById('aiApiStatus')||{}).value||'',min=parseInt((document.getElementById('aiApiMin')||{}).value||'0',10)||0,filtered=endpoints.filter(item=>{const hay=`${item.method||''} ${item.url||''} ${item.route||''} ${item.host||''} ${(item.sources||[]).join(' ')}`;const d=(window.WBRID_ENRICH||{})[String(item.url||'')]||{};const code=String(d.status||item.status||0),size=Number(d.size||0);if(st&&!code.startsWith(st))return false;if(min&&size<min)return false;return hay.toLowerCase().includes(q)&&!wbExcluded(hay,terms)}),pages=Math.max(1,Math.ceil(filtered.length/apiPageSize));apiCurrent=Math.min(apiCurrent,pages);const start=(apiCurrent-1)*apiPageSize;apiBody.innerHTML=filtered.slice(start,start+apiPageSize).map(item=>{const u=String(item.url||''),d=(window.WBRID_ENRICH||{})[u]||{},st=Number(d.status||item.status||0),sz=Number(d.size||0);const http=st?(st<400?`<span style="color:#4ade80">${st}</span>`:`<span style="color:#f87171">${st}</span>`):'<span style="color:#64748b">—</span>';const size=sz?(sz>=1048576?(sz/1048576).toFixed(1)+' MB':sz>=1024?(sz/1024).toFixed(1)+' KB':sz+' B'):'—';const shot=d.shot?`<a href="#" onclick="return shot('${d.shot}')"><img src="${d.shot}" style="width:54px;border-radius:4px;border:1px solid #334155"></a>`:'—';const icon=d.favicon?`<img src="${d.favicon}" style="width:14px;height:14px;vertical-align:middle;margin-right:.25rem">`:'';return `<tr><td><code>${esc(item.method||'UNKNOWN')}</code></td><td style="overflow-wrap:anywhere">${icon}${apiTarget(item)}</td><td>${http}</td><td>${size}</td><td>${shot}</td><td>${sourceDetails(item.sources)}</td></tr>`}).join('')||'<tr><td colspan="6">Nenhum endpoint corresponde ao filtro.</td></tr>';apiCount.textContent=`${filtered.length.toLocaleString()} endpoint(s)`;apiPage.textContent=`Página ${apiCurrent} de ${pages}`;document.getElementById('aiApiPrev').disabled=apiCurrent<=1;document.getElementById('aiApiNext').disabled=apiCurrent>=pages}
+  if(endpoints.length){apiSection.hidden=false;renderAPI();apiSearch.addEventListener('input',()=>{apiCurrent=1;renderAPI()});document.getElementById('aiApiExclude').addEventListener('input',()=>{apiCurrent=1;renderAPI()});['aiApiStatus','aiApiMin'].forEach(id=>{const el=document.getElementById(id);if(el)el.addEventListener('input',()=>{apiCurrent=1;renderAPI()})});document.getElementById('aiApiPrev').addEventListener('click',()=>{apiCurrent--;renderAPI()});document.getElementById('aiApiNext').addEventListener('click',()=>{apiCurrent++;renderAPI()})}
   const findings=Array.isArray(data.findings)?data.findings:[];
   list.innerHTML=findings.length?'':'<div class="empty-state">A IA não produziu achados adicionais confirmáveis.</div>';
   findings.forEach((f,i)=>{const urls=(f.urls||[]).slice(0,5),sources=f.sources||[],article=document.createElement('article');article.className=`card finding-card severity-${esc(f.severity||'info')}`;article.dataset.severity=f.severity||'info';article.dataset.search=`${f.title||''} ${f.category||''} ${f.target||''}`.toLowerCase();article.innerHTML=`<span class="section-number">#${String(i+1).padStart(3,'0')} · IA</span><h3>${esc(f.title||'Achado complementar')}</h3><div class="finding-meta"><span>${esc(f.category||'Correlação')}</span><span>${esc((f.severity||'info').toUpperCase())}</span><span>confiança ${esc(f.confidence||'média')}</span><span>${esc(f.target||'')}</span></div><p>${esc(f.description||'')}</p>${f.evidence?`<details><summary>Evidência</summary><pre class="evidence-block">${esc(f.evidence)}</pre></details>`:''}${f.recommendation?`<details><summary>Recomendação</summary><p>${esc(f.recommendation)}</p></details>`:''}${sources.length?sourceDetails(sources):''}${urls.length?`<details><summary>URLs representativas</summary><div class="evidence-block">${urls.map(u=>`<a href="${esc(u)}" target="_blank" rel="noreferrer">${esc(u)}</a>`).join('<br>')}</div></details>`:''}`;list.appendChild(article)});
@@ -1693,6 +1758,7 @@ main() {
     log_info "Gerando páginas HTML..."
     generate_css
     generate_js
+    [[ -f "${ASSETS_DIR}/enrich.js" ]] || echo 'window.WBRID_ENRICH={};' > "${ASSETS_DIR}/enrich.js"
     generate_ai_assets
     generate_index
     generate_subdomains_page
