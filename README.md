@@ -45,7 +45,6 @@ saídas geradas versionadas (ver `.gitignore`).
 | `bird-export.py` | exporta achados para SARIF e ZAP |
 | `tool-web-ai-analysis.sh` + `bird-ai-analysis.py` | análise IA em segundo plano |
 | `status.sh` | monitor do fluxo em terminal separado (`./status.sh 5`) |
-| `tests/` | teste de fumaça e fixtures locais |
 | `README.md` | esta documentação |
 
 São gerados em tempo de execução e ficam fora do versionamento: `OUT-WEB-BIRD/`,
@@ -787,18 +786,6 @@ Também é possível desativar partes ativas:
 ```
 
 Mesmo com limites menores, a extração determinística dos arquivos textuais úteis permanece ativa.
-
-## Testes
-
-```bash
-bash tests/smoke-test.sh
-```
-
-O script sobe um servidor local com fixtures (`tests/fixtures/site`), roda o
-Bird-CraftJS e a análise IA em modo `--no-llm`, e valida: ausência de `{`/`}` nas
-rotas, host só com evidência, expansão de OpenAPI, formulários, links estáticos,
-hosts externos e ausência de domínio inventado. Não toca em `OUT-WEB-BIRD/` nem em
-`dashboard/`.
 
 ## Regenerar somente o relatório
 

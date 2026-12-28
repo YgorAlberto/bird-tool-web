@@ -1,8 +1,1 @@
-4.0.0.1
-BIRD-TOOL-WEB — versão da ferramenta.
-Formato: 4 dígitos separados por ponto (A.B.C.D).
-  A = mudança significativa/complexa (arquitetura, novo motor, quebra de fluxo)
-  B = nova etapa/feature
-  C = melhoria incremental
-  D = correção/ajuste básico
-Atualize este arquivo ao entregar uma mudança (o --version lê daqui).
+4.0.0.2
