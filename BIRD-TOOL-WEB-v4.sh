@@ -27,6 +27,10 @@ REDO_SHODAN=0
 OPEN_BROWSER=1
 SHODAN_TOKEN_ARG=""
 BIRD_ENRICH_ARGS=()
+FORCE=0
+NO_NUCLEI=0
+NO_WEBCHECKS=0
+CACHE_DIR="OUT-WEB-BIRD/.cache"
 
 C_G=$'\033[0;32m'; C_B=$'\033[0;34m'; C_Y=$'\033[1;33m'; C_R=$'\033[0;31m'; C_N=$'\033[0m'
 info() { echo "${C_B}[INFO]${C_N} $*"; }
@@ -55,6 +59,10 @@ Opções:
   --skip-checks             não verifica dependências nem oferece instalação
   --no-browser              não abre o dashboard no navegador
   --screenshot-limite N     máximo de screenshots no enriquecimento (0 desliga)
+  --no-nuclei               não executa o Nuclei (mesmo se instalado)
+  --no-webchecks            não executa as checagens CORS/redirect/OAuth
+  --no-cache                ignora o cache incremental
+  --force                   igual a --no-cache (refaz todas as etapas)
   -h, --help                esta ajuda
 
 Variáveis: BIRD_AI_ENABLED, BIRD_SCOPE_DOMAIN, BIRD_HARVEST_BASE,
@@ -74,6 +82,9 @@ while [[ $# -gt 0 ]]; do
         --redo-shodan)      REDO_SHODAN=1; shift ;;
         --shodan-token)     SHODAN_TOKEN_ARG="${2:-}"; shift 2 ;;
         --screenshot-limite) BIRD_ENRICH_ARGS+=(--shots "${2:-0}"); shift 2 ;;
+        --no-nuclei)        NO_NUCLEI=1; shift ;;
+        --no-webchecks)     NO_WEBCHECKS=1; shift ;;
+        --no-cache|--force) FORCE=1; shift ;;
         --no-prompt|--yes|-y) NO_PROMPT=1; shift ;;
         --skip-checks)      SKIP_CHECKS=1; shift ;;
         --no-browser)       OPEN_BROWSER=0; shift ;;
@@ -230,6 +241,13 @@ load_targets() {
     done < target.txt
 }
 
+# ─── cache incremental ─────────────────────────────────────────────────────
+cache_ok() {
+    [[ "$FORCE" -eq 1 ]] && return 1
+    [[ -f "$CACHE_DIR/$1.sha" && "$(cat "$CACHE_DIR/$1.sha" 2>/dev/null)" == "$2" ]]
+}
+cache_put() { mkdir -p "$CACHE_DIR"; echo "$2" > "$CACHE_DIR/$1.sha"; }
+
 # ─── etapas ────────────────────────────────────────────────────────────────
 stage() { echo ""; echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"; echo "▶ $*"; echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"; }
 
@@ -267,7 +285,14 @@ stage_parsing() {
 
 stage_subdomains() {
     stage "4/12 · Descoberta complementar (CT, dnsdumpster, brute-force e gobuster DNS)"
+    local key
+    key=$( { cat target-full.txt 2>/dev/null; echo "$DNS_WORDLIST"; } | sha1sum | cut -c1-16)
+    if cache_ok subdomains "$key"; then
+        info "cache: descoberta de subdomínios já processada (use --force para refazer)"
+        return 0
+    fi
     BIRD_DNS_WORDLIST="$DNS_WORDLIST" ./tool-bird-subdomains.sh
+    cache_put subdomains "$key"
 }
 
 stage_validate() {
@@ -290,7 +315,14 @@ stage_katana_second() {
 stage_harvest() {
     stage "8/12 · Coleta (download + mirror + mini-fuzz em /tmp)"
     load_targets
+    local key
+    key=$( for t in "${TARGETS[@]}"; do cat "OUT-WEB-BIRD/$t/$t-FULL-URLs" 2>/dev/null; done | sha1sum | cut -c1-16)
+    if cache_ok harvest "$key"; then
+        info "cache: coleta já processada (use --force para refazer)"
+        return 0
+    fi
     ./tool-bird-harvest.sh "${TARGETS[@]}"
+    cache_put harvest "$key"
 }
 
 stage_craftjs() {
@@ -303,6 +335,42 @@ stage_final() {
     stage "10/12 · Final Findings (HTTP/TLS/headers/métodos)"
     load_targets
     BIRD_SCOPE_DOMAIN="$BIRD_SCOPE_DOMAIN" ./tool-bird-final-findings.sh "${TARGETS[@]}"
+}
+
+stage_nuclei() {
+    [[ "$NO_NUCLEI" -eq 1 ]] && { info "Nuclei desativado por --no-nuclei"; return 0; }
+    stage "10b · Nuclei (templates sobre as URLs coletadas)"
+    if command -v nuclei >/dev/null 2>&1; then
+        python3 bird-nuclei.py --out-dir OUT-WEB-BIRD --scope-domain "$BIRD_SCOPE_DOMAIN" \
+            --severity "${BIRD_NUCLEI_SEVERITY:-critical,high,medium}" || warn "Nuclei falhou (segue sem ele)"
+    else
+        warn "nuclei não encontrado — etapa ignorada (go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest)"
+    fi
+}
+
+stage_webchecks() {
+    [[ "$NO_WEBCHECKS" -eq 1 ]] && { info "WebChecks desativado por --no-webchecks"; return 0; }
+    stage "10c · WebChecks (CORS, open redirect e OAuth)"
+    python3 bird-webchecks.py --out-dir OUT-WEB-BIRD --scope-domain "$BIRD_SCOPE_DOMAIN" \
+        || warn "WebChecks falhou (segue sem ele)"
+}
+
+stage_score() {
+    stage "10d · Score de exposição por subdomínio"
+    python3 bird-score.py --out-dir OUT-WEB-BIRD --dashboard-dir dashboard \
+        --scope-domain "$BIRD_SCOPE_DOMAIN" || warn "score falhou"
+}
+
+stage_snapshot() {
+    stage "10e · Retrato da execução e diff"
+    python3 bird-snapshot.py --out-dir OUT-WEB-BIRD --scope-domain "$BIRD_SCOPE_DOMAIN" \
+        || warn "snapshot falhou"
+}
+
+stage_export() {
+    stage "10f · Exportação (SARIF e ZAP)"
+    python3 bird-export.py --out-dir OUT-WEB-BIRD --scope-domain "$BIRD_SCOPE_DOMAIN" \
+        || warn "exportação falhou"
 }
 
 stage_enrich() {
@@ -374,6 +442,11 @@ stage_katana_second
 stage_harvest
 stage_craftjs
 stage_final
+stage_nuclei
+stage_webchecks
+stage_score
+stage_snapshot
+stage_export
 stage_enrich
 stage_dashboard
 stage_ai_background

@@ -218,7 +218,7 @@ process_all_data() {
                     # Rotas/links obtidos no scraping estático (sem duplicar as rotas literais de JS).
                     jq -c '.links[]? | select((.external // false) != true) | select((((.kind // "") | tostring) | contains("literal-route")) | not) | {titulo:("Rota/Link [" + ((.kind // "estático") | tostring) + "]"),dado:(.value // ""),url:(.sources[0] // "")}' "$file" 2>/dev/null >> "$CRAFTJS_FILE" ;;
 
-                *-bird-final-findings.json)
+                *-bird-final-findings.json|*-webchecks.json|*-nuclei.json)
                     jq -c --arg source "$fname" '.findings[]? + {_source_file:$source}' "$file" 2>/dev/null >> "$FINAL_FINDINGS_FILE" ;;
 
                 *katana.json)
@@ -687,6 +687,7 @@ generate_nav() {
                 <a href="urls.html" $([ "$current" = "urls" ] && echo 'class="active"')>URLs</a>
                 <a href="tree.html" $([ "$current" = "tree" ] && echo 'class="active"')>Tree</a>
                 <a href="dns.html" $([ "$current" = "dns" ] && echo 'class="active"')>DNS</a>
+                <a href="historico.html" $([ "$current" = "historico" ] && echo 'class="active"')>Histórico</a>
             </div>
         </div>
     </nav>
@@ -818,6 +819,7 @@ $(generate_nav "subdomains")
                 <th>IPs Relacionados <button class="export-btn" style="padding:.1rem .35rem;font-size:.7rem" onclick="wbCopyScan('ips')" title="copiar IPs">📋</button></th>
                 <th>Infraestrutura IA</th>
                 <th>Portas + Serviços <button class="export-btn" style="padding:.1rem .35rem;font-size:.7rem" onclick="wbCopyScan('ports')" title="copiar portas">📋</button></th>
+                <th>Risco</th>
                 <th>Ações</th>
             </tr></thead>
             <tbody>
@@ -872,6 +874,9 @@ EOFHTML
         if [[ -n "$ips" ]]; then
             echo "$all_ports_data" | grep -oE '[0-9]{1,5}/[a-z0-9-]+' | cut -d/ -f1 >> "${TEMP_DIR}/all_ports.txt"
         fi
+
+        # score de exposição (preenchido por assets/scores.js)
+        local score_cell="<td class=\"score-cell\" data-host=\"$sub\" title=\"\">—</td>"
 
         # Encode for URLs
         local sub_enc=$(python3 -c "import urllib.parse;print(urllib.parse.quote('$sub'))" 2>/dev/null || echo "$sub")
@@ -1017,7 +1022,7 @@ else:
 
         actions+="</div>"
 
-        echo "<tr><td>$idx</td><td>$badge</td><td><a href=\"https://$sub\" target=\"_blank\" style=\"color:#60a5fa\"><code>$sub</code></a></td><td class=\"ip-cell\">$ip_html</td><td class=\"ai-infra-cell\" data-host=\"$sub\"><span style=\"color:#64748b\">aguardando IA</span></td><td>$ports_html</td><td class=\"actions-cell\">$actions</td></tr>" >> "${DASHBOARD_DIR}/subdomains.html"
+        echo "<tr><td>$idx</td><td>$badge</td><td><a href=\"https://$sub\" target=\"_blank\" style=\"color:#60a5fa\"><code>$sub</code></a></td><td class=\"ip-cell\">$ip_html</td><td class=\"ai-infra-cell\" data-host=\"$sub\"><span style=\"color:#64748b\">aguardando IA</span></td><td>$ports_html</td>$score_cell<td class=\"actions-cell\">$actions</td></tr>" >> "${DASHBOARD_DIR}/subdomains.html"
         idx=$((idx + 1))
     done
 
@@ -1091,6 +1096,7 @@ print('</div></div>')
 
     cat >> "${DASHBOARD_DIR}/subdomains.html" <<'EOFHTML'
 </div><script src="assets/ai-data.js"></script><script src="assets/scan-data.js"></script><script src="assets/script.js"></script><script>
+document.addEventListener('DOMContentLoaded',()=>{const S=window.WBRID_SCORES||{};document.querySelectorAll('.score-cell').forEach(cell=>{const s=S[String(cell.dataset.host||'').toLowerCase()];if(!s){cell.textContent='—';return}const color=s.score>=70?'#f87171':s.score>=45?'#fb923c':s.score>=25?'#fbbf24':'#60a5fa';cell.innerHTML=`<strong style="color:${color}">${s.score}</strong><br><small>${esc(s.band||'')}</small>`;cell.title=(s.reasons||[]).join(' · ')})});
 function wbCopyScan(key){const d=window.WBRID_SCAN_DATA||{};const v=(key==='nmap')?(d.nmap||''):(key==='nmap_open')?(d.nmap_open||''):(Array.isArray(d[key])?d[key].join('\n'):'');if(v)wbCopy(v);}
 document.addEventListener('DOMContentLoaded',()=>{const data=window.WBRID_AI_DATA||{},rows=Array.isArray(data.infrastructure)?data.infrastructure:[],byHost={};rows.forEach(item=>{const host=String(item.host||'').toLowerCase();if(host)(byHost[host]||(byHost[host]=[])).push(item)});document.querySelectorAll('.ai-infra-cell').forEach(cell=>{const items=byHost[String(cell.dataset.host||'').toLowerCase()]||[];cell.textContent='';if(!items.length){cell.textContent=data.status==='ready'?'—':'aguardando IA';return}items.slice(0,4).forEach(item=>{const line=document.createElement('div'),provider=document.createElement('strong'),detail=document.createElement('small');provider.textContent=item.provider||'Provedor detectado';detail.textContent=`${item.type||''}${item.ip?' · '+item.ip:''}`;detail.style.display='block';detail.style.color='#64748b';line.append(provider,detail);line.title=item.evidence||'';line.style.marginBottom='.35rem';cell.appendChild(line)})})});
 </script></body></html>
@@ -1548,6 +1554,8 @@ GROUPS = OrderedDict([
     ("forms", ("Formulários e CSRF/CORS", ("csrf", "cors", "formulário", "formulario"))),
     ("methods", ("Métodos HTTP", ("método", "metodo"))),
     ("exposure", ("Exposição de informação", ("information disclosure", "exposição", "exposicao", "arquivo", "sensitive"))),
+    ("oauth", ("OAuth e redirecionamento", ("oauth", "open redirect", "redirecionamento aberto"))),
+    ("nuclei", ("Nuclei", ("nuclei",))),
 ])
 
 path = os.environ["FINAL_FINDINGS_FILE"]
@@ -1622,7 +1630,7 @@ if buckets["headers"]:
             print(f'<div class="final-line"><b>{html.escape(str(item.get("title","")))}</b> · {html.escape(str(item.get("target","")))}</div>')
     print('</div>')
 
-for key in ("tls", "cookies", "forms", "methods", "exposure", "other"):
+for key in ("tls", "cookies", "forms", "methods", "exposure", "oauth", "nuclei", "other"):
     if not buckets[key]:
         continue
     label = GROUPS[key][0] if key in GROUPS else "Outros"
@@ -1658,6 +1666,80 @@ EOFHTML
 # ============================================
 # PAGE: AI FINDINGS
 # ============================================
+
+generate_history_page() {
+    local history_file="${OUT_DIR}/${PRIMARY_DOMAIN}/${PRIMARY_DOMAIN}-history.json"
+    cat > "${DASHBOARD_DIR}/historico.html" <<EOFHTML
+<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>${REPORT_TITLE}</title><link rel="stylesheet" href="assets/style.css">
+<style>
+.hist-table{width:100%;border-collapse:collapse;font-size:.82rem}
+.hist-table th,.hist-table td{padding:.45rem .6rem;border-bottom:1px solid rgba(51,65,85,.6);text-align:left}
+.hist-table th{color:#93c5fd;font-size:.72rem;text-transform:uppercase;letter-spacing:.03em}
+.diff-chip{display:inline-block;padding:.05rem .4rem;border-radius:.3rem;font-size:.7rem;margin-left:.25rem}
+.diff-plus{background:rgba(74,222,128,.12);color:#86efac}
+.diff-minus{background:rgba(248,113,113,.12);color:#fca5a5}
+.diff-list{font-family:monospace;font-size:.75rem;color:#cbd5e1;margin:.35rem 0 .6rem;overflow-wrap:anywhere}
+</style></head><body>
+$(generate_nav "historico")
+<main class="container"><section class="card hero-card"><span class="eyebrow">evolução das execuções</span><h2>Histórico</h2><p>Retratos por execução e o que mudou desde a anterior.</p></section>
+<div id="histBody"></div></main>
+<script src="assets/script.js"></script><script>
+EOFHTML
+    HISTORY_FILE="$history_file" python3 <<'PYHIST' >> "${DASHBOARD_DIR}/historico.html"
+import html, json, os
+from pathlib import Path
+
+path = Path(os.environ.get("HISTORY_FILE", ""))
+data = {}
+try:
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+except Exception:
+    data = {}
+runs = data.get("runs") or []
+if not runs:
+    print('<div class="card"><div class="empty-state">Nenhum histórico ainda — rode o fluxo para gerar o primeiro retrato.</div></div>')
+else:
+    print('<div class="card"><h3>Execuções</h3><div class="table-container"><table class="hist-table"><thead><tr>'
+          '<th>Data</th><th>Subdomínios</th><th>Endpoints</th><th>Achados</th><th>URLs</th><th>Variação</th></tr></thead><tbody>')
+    for run in reversed(runs[-20:]):
+        diff = run.get("diff") or {}
+        added = len(((diff.get("subdomains") or {}).get("added") or []))
+        removed = len(((diff.get("subdomains") or {}).get("removed") or []))
+        chips = (f'<span class="diff-chip diff-plus">+{added} sub</span>' if added else '') + \
+                (f'<span class="diff-chip diff-minus">−{removed} sub</span>' if removed else '')
+        print(f'<tr><td class="mono">{html.escape(str(run.get("generated_at") or run.get("timestamp"))[:19]).replace("T"," ")}</td>'
+              f'<td>{run.get("subdomains",0)}</td><td>{run.get("endpoints",0)}</td><td>{run.get("findings",0)}</td>'
+              f'<td>{run.get("urls",0)}</td><td>{chips or "—"}</td></tr>')
+    print('</tbody></table></div></div>')
+
+    latest = runs[-1]
+    diff = latest.get("diff") or {}
+    if not diff.get("first_run"):
+        print('<div class="card"><h3>Mudanças desde a execução anterior</h3>')
+        for key, label in (("subdomains", "Subdomínios"), ("endpoints", "Endpoints"), ("findings", "Achados")):
+            block = diff.get(key) or {}
+            added = block.get("added") or []
+            removed = block.get("removed") or []
+            if not added and not removed:
+                continue
+            print(f'<details><summary><strong>{label}</strong> '
+                  f'<span class="diff-chip diff-plus">+{len(added)}</span>'
+                  f'<span class="diff-chip diff-minus">−{len(removed)}</span></summary>')
+            if added:
+                print('<div class="diff-list">+ ' + '<br>+ '.join(html.escape(str(x)) for x in added[:100]) + '</div>')
+            if removed:
+                print('<div class="diff-list">− ' + '<br>− '.join(html.escape(str(x)) for x in removed[:100]) + '</div>')
+            print('</details>')
+        for item in diff.get("findings", {}).get("severity_changed") or []:
+            print(f'<div class="diff-list">{html.escape(str(item.get("title")))}: '
+                  f'{html.escape(str(item.get("from")))} → {html.escape(str(item.get("to")))}</div>')
+        print('</div>')
+PYHIST
+    cat >> "${DASHBOARD_DIR}/historico.html" <<'EOFHTML'
+</script></body></html>
+EOFHTML
+}
 
 generate_ai_assets() {
     if [[ "$AI_ENABLED" =~ ^(1|s|S|y|Y)$ ]]; then
@@ -1767,6 +1849,7 @@ main() {
     generate_tree_page
     generate_dns_page
     generate_final_findings_page
+    generate_history_page
     cp "${DASHBOARD_DIR}/index.html" "${DASHBOARD_DIR}/relatorio.html"
 
     # Clean up removed pages

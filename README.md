@@ -37,6 +37,11 @@ saídas geradas versionadas (ver `.gitignore`).
 | `tool-bird-final-findings.sh` + `bird-final-findings.py` | checagens HTTP/TLS/headers/métodos |
 | `tool-web-dashboard.sh` | gera o relatório HTML |
 | `bird-enrich.py` | enriquece URLs com status HTTP, tamanho, favicon e screenshot |
+| `bird-score.py` | score de exposição por subdomínio |
+| `bird-snapshot.py` | retrato por execução e diff com a anterior (página Histórico) |
+| `bird-webchecks.py` | CORS, open redirect e OAuth guiados pelo inventário |
+| `bird-nuclei.py` | roda Nuclei sobre as URLs coletadas |
+| `bird-export.py` | exporta achados para SARIF e ZAP |
 | `tool-web-ai-analysis.sh` + `bird-ai-analysis.py` | análise IA em segundo plano |
 | `status.sh` | monitor do fluxo em terminal separado (`./status.sh 5`) |
 | `tests/` | teste de fumaça e fixtures locais |
@@ -187,6 +192,8 @@ Opções:
 ./BIRD-TOOL-WEB-v4.sh --no-prompt          # sem perguntas (padrões)
 ./BIRD-TOOL-WEB-v4.sh --skip-checks        # sem verificação/instalação
 ./BIRD-TOOL-WEB-v4.sh --screenshot-limite 20
+./BIRD-TOOL-WEB-v4.sh --no-nuclei --no-webchecks
+./BIRD-TOOL-WEB-v4.sh --no-cache      # ignora o cache incremental (igual a --force)
 ```
 
 Quando a IA é ativada, o relatório HTML já fica pronto antes dela terminar. Depois que a IA concluir, basta atualizar a página para liberar e preencher o menu `IA Findings`.
@@ -511,6 +518,38 @@ ffuf -u https://alvo/FUZZ -w OUT-WEB-BIRD/alvo/alvo-ROUTES-FUZZ -mc all -fc 404
 Entram endpoints e rotas/link estáticos do escopo; ficam de fora assets, bases soltas
 (`/api/v1`), rotas que são só `:param` e qualquer ruído de seletor/expressão. O JSON
 também traz as chaves `routes` e `fuzz_routes`.
+
+## Evolução entre execuções (Histórico)
+
+`bird-snapshot.py` grava um retrato por execução em
+`OUT-WEB-BIRD/<escopo>/snapshots/` e um `-history.json` com os números
+(subdomínios, endpoints, achados, URLs) e o **diff** com a execução anterior:
+o que apareceu, o que sumiu e achados que mudaram de severidade. O dashboard
+mostra isso na página **Histórico** (menu), sem tocar nas demais páginas.
+
+## Score de exposição
+
+`bird-score.py` calcula 0–100 por subdomínio combinando os achados (critical/high/
+medium/low), o risco da leitura profunda da IA e o volume de endpoints. Aparece como
+coluna **Risco** na página Subdomínios (com os motivos no tooltip) — dados em
+`OUT-WEB-BIRD/<escopo>/<escopo>-scores.json` e `dashboard/assets/scores.js`.
+
+## Nuclei, WebChecks e exportação
+
+- `bird-nuclei.py` roda o Nuclei (se instalado) sobre as URLs coletadas, com
+  `--severity critical,high,medium`, e converte o resultado para o mesmo schema dos
+  achados; aparece no Final Findings no grupo **Nuclei**.
+- `bird-webchecks.py` testa **CORS** (origem de terceiro), **open redirect** nos
+  parâmetros `next/url/redirect/...` e identifica endpoints **OAuth/OIDC**; entra no
+  Final Findings nos grupos *CORS*, *OAuth e redirecionamento*.
+- `bird-export.py` gera `OUT-WEB-BIRD/<escopo>/exports/<escopo>.sarif` (SARIF 2.1.0)
+  e `<escopo>-zap.json` para consumo em CI/pipeline.
+
+## Cache incremental
+
+O orquestrador guarda um hash dos insumos das etapas caras (descoberta de
+subdomínios e coleta) em `OUT-WEB-BIRD/.cache/`. Se nada mudou, a etapa é pulada.
+Use `--force`/`--no-cache` para refazer.
 
 ## Bird Final Findings
 
