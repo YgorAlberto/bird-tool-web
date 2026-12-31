@@ -11,9 +11,18 @@
 
 cd OUT-WEB-BIRD/ || { echo "[parsing-domains] OUT-WEB-BIRD não encontrado" >&2; exit 1; }
 
-target=$(head -n 1 ../target.txt 2>/dev/null | sed -E 's#^[A-Za-z][A-Za-z0-9+.-]*://##; s#/.*$##; s#:.*$##' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+# Escopo: 1) BIRD_SCOPE_DOMAIN (MAIN/ambiente) 2) .current-scope 3) target.txt.
+# target.txt pode conter subdomínios validados; o escopo/apex fica em .current-scope.
+scope="${BIRD_SCOPE_DOMAIN:-}"
+if [ -z "$scope" ] && [ -s .current-scope ]; then
+    scope=$(head -n 1 .current-scope 2>/dev/null)
+fi
+if [ -z "$scope" ]; then
+    scope=$(head -n 1 ../target.txt 2>/dev/null)
+fi
+target=$(printf '%s' "$scope" | sed -E 's#^[A-Za-z][A-Za-z0-9+.-]*://##; s#/.*$##; s#:.*$##' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
 if [ -z "$target" ]; then
-    echo "[parsing-domains] target.txt vazio ou inválido" >&2
+    echo "[parsing-domains] escopo vazio ou inválido (--scope não informado e target.txt vazio)" >&2
     exit 1
 fi
 

@@ -161,7 +161,7 @@ Rode manualmente:
 ## Versão da ferramenta
 
 ```bash
-./BIRD-TOOL-WEB.sh --version      # BIRD-TOOL-WEB 4.0.0.1
+./BIRD-TOOL-WEB.sh --version      # BIRD-TOOL-WEB 4.1.0.0
 ```
 
 A versão tem **4 dígitos** (`A.B.C.D`), lidos do arquivo `VERSION`:
@@ -201,13 +201,18 @@ Antes de começar, o orquestrador faz um **preflight**:
 Opções:
 
 ```bash
+./BIRD-TOOL-WEB.sh --keep-working --scope exemplo.com.br   # retoma de onde parou
+./BIRD-TOOL-WEB.sh --only craftjs --scope exemplo.com.br   # roda só uma etapa
+./BIRD-TOOL-WEB.sh --only harvest,dashboard --scope exemplo.com.br
+./BIRD-TOOL-WEB.sh --skip nuclei,enrich                    # exclui etapas do fluxo
+./BIRD-TOOL-WEB.sh --list-stages                           # catálogo de etapas/dependências
 ./BIRD-TOOL-WEB.sh --with-ai            # já ativa a IA
 ./BIRD-TOOL-WEB.sh --no-ai              # sem IA (e limpa a coleta temporária)
-./BIRD-TOOL-WEB.sh --remake-dashboard   # só regenera o HTML
+./BIRD-TOOL-WEB.sh --remake-dashboard --scope exemplo.com.br  # só regenera o HTML
 ./BIRD-TOOL-WEB.sh --rediscover-dns     # refaz descoberta/validação de subdomínios
 ./BIRD-TOOL-WEB.sh --dns-wordlist F     # wordlist do brute-force DNS
 ./BIRD-TOOL-WEB.sh --redo-ai            # refaz a análise IA (primeiro plano)
-./BIRD-TOOL-WEB.sh --redo-shodan        # descarta cache do Shodan e regera o HTML
+./BIRD-TOOL-WEB.sh --redo-shodan --scope exemplo.com.br # limpa cache do Shodan e regera o HTML
 ./BIRD-TOOL-WEB.sh --shodan-token TOKEN # token do Shodan nesta execução
 ./BIRD-TOOL-WEB.sh --no-prompt          # sem perguntas (padrões)
 ./BIRD-TOOL-WEB.sh --skip-checks        # sem verificação/instalação
@@ -216,22 +221,107 @@ Opções:
 ./BIRD-TOOL-WEB.sh --no-cache      # ignora o cache incremental (igual a --force)
 ```
 
-Quando a IA é ativada, o relatório HTML já fica pronto antes dela terminar. Depois que a IA concluir, basta atualizar a página para liberar e preencher o menu `IA Findings`.
+O preflight agora verifica **apenas as ferramentas das etapas selecionadas**. No
+fluxo completo continua conferindo o conjunto todo. Wordlist de DNS, token do
+Shodan e pergunta da IA só entram quando as etapas correspondentes estão
+selecionadas. Em execução isolada (`--only`/opções legadas), ferramenta obrigatória
+ausente interrompe antes de rodar; no fluxo completo o aviso continua como antes.
+
+## Rodar só algumas etapas (`--only` / `--skip`)
+
+`--list-stages` mostra, para cada etapa, o que ela faz, do que depende e o que gera.
+Os nomes aceitos são `discovery, katana, parsing, subdomains, validate, secondary,
+katana2, harvest, craftjs, final, nuclei, webchecks, score, snapshot, export, enrich,
+dashboard, ai` (e aliases como `bird-craftjs`, `bird-harvest`, `final-findings`, `ia`).
+
+```bash
+./BIRD-TOOL-WEB.sh --only craftjs --scope exemplo.com.br
+./BIRD-TOOL-WEB.sh --only harvest --scope exemplo.com.br
+./BIRD-TOOL-WEB.sh --only final,dashboard --scope exemplo.com.br
+./BIRD-TOOL-WEB.sh --only discovery,katana,craftjs --scope exemplo.com.br
+./BIRD-TOOL-WEB.sh --skip nuclei,enrich,webchecks
+```
+
+As dependências são conferidas de verdade, por escopo e por alvo. Se faltar o
+insumo (por exemplo, `--only craftjs` sem URLs/harvest, `--only final` sem URLs,
+`--only webchecks` sem o inventário do craftjs, `--only dashboard` sem nenhum dado
+do escopo), a execução **para** e diz qual etapa rodar antes; não ocorre mais a
+chamada vazia que parecia ter rodado. Cada etapa só é marcada como concluída se o
+processo terminar bem **e** os artefatos daquela execução existirem/forem atualizados
+(JSONs, páginas do dashboard, etc.). Se uma etapa rodar de novo, os marcadores das
+etapas seguintes são apagados para a retomada não pular nada.
+
+Fluxo completo (sem `--only`/`--skip`) continua na ordem original e, se uma etapa
+falhar, as seguintes que dependem dela são puladas com aviso claro.
+
+## Retomar de onde parou (`--keep-working`)
+
+O orquestrador grava um marcador por etapa em `OUT-WEB-BIRD/<escopo>/.state/`.
+`--keep-working` usa esse estado para:
+
+- pular etapas já concluídas e com artefatos válidos;
+- retomar a partir da primeira etapa sem marcador válido (inclusive se o artefato
+  foi apagado ou ficou incompleto);
+- refazer todas as etapas seguintes a partir desse ponto;
+- conferir o escopo e `target.txt` contra o estado salvo — se a lista mudou, começa
+  do início em vez de retomar com dados inconsistentes;
+- não repetir a IA se a saída já está pronta ou se o processo ainda está rodando.
+
+```bash
+./BIRD-TOOL-WEB.sh --keep-working --scope exemplo.com.br
+./BIRD-TOOL-WEB.sh --keep-working --scope exemplo.com.br --with-ai
+```
+
+Também é possível combinar com `--only`/`--skip`. O estado fica dentro de
+`OUT-WEB-BIRD/`, que não é versionado.
+
+## Escopo manual no dashboard
+
+O dashboard **não lê mais `target.txt`** para adivinhar o escopo. Quando ele roda
+sozinho, o escopo é obrigatório:
+
+```bash
+./BIRD-TOOL-WEB.sh --only dashboard --scope exemplo.com.br
+./BIRD-TOOL-WEB.sh --remake-dashboard --scope exemplo.com.br
+./tool-web-dashboard.sh --scope exemplo.com.br
+```
+
+Sem `--scope`, o dashboard encerra com erro explicando o parâmetro. Isso evita o
+caso em que `target.txt` (já preenchido com subdomínios validados) fazia o
+relatório usar o primeiro subdomínio como escopo. O dashboard lê **tudo** o que
+existe em `OUT-WEB-BIRD` para o escopo informado — saídas das ferramentas, craftjs,
+final findings, Nuclei, WebChecks, IA, score, enriquecimento, histórico, URLs do
+harvest — e reconstrói `ai-data.js`, `scores.js` e `enrich.js` a partir dos JSONs
+do escopo, mesmo que IA/score/enriquecimento tenham rodado separadamente.
+
+Quando a IA é ativada no fluxo completo, o relatório HTML já fica pronto antes dela terminar. Depois que a IA concluir, basta atualizar a página para liberar e preencher o menu `IA Findings`.
 
 ## Saídas principais
 
 ```text
 OUT-WEB-BIRD/<target>/
-  <target>-FULL-URLs
+  <target>-FULL-URLs            (união das URLs descobertas/baixadas)
+  <target>-URL-*                (listas por fonte: urlfinder, hakrawler, waybackurls, gau, katana…)
+  <target>-katana.json
+  <target>-harvest.json         (índice compacto da coleta)
+  <target>-HARVEST-LIST / -HARVEST-URLS
   <target>-bird-craftjs
   <target>-bird-craftjs.json   (endpoints com rota/host/evidências + links estáticos)
   <target>-ROUTES              (rotas sem esquema/host, para fuzzing)
   <target>-ROUTES-FUZZ         (mesmas rotas com :param → FUZZ)
   <target>-bird-final-findings.json
-  <target>-bird-ai-findings.json
-  <target>-bird-ai-manifest.json
-  <target>-bird-ai.log
   demais outputs das ferramentas
+
+OUT-WEB-BIRD/<escopo>/
+  <escopo>-subdomains.json / <escopo>-SUBDOMAINS
+  <escopo>-scores.json
+  <escopo>-enrich.json
+  <escopo>-history.json
+  <escopo>-webchecks.json / <escopo>-nuclei.json
+  <escopo>-bird-ai-findings.json / <escopo>-bird-ai-manifest.json / <escopo>-bird-ai.log
+  exports/<escopo>.sarif / <escopo>-zap.json
+  snapshots/
+  .state/                      (marcadores do --keep-working)
 
 dashboard/
   index.html
@@ -571,6 +661,11 @@ O orquestrador guarda um hash dos insumos das etapas caras (descoberta de
 subdomínios e coleta) em `OUT-WEB-BIRD/.cache/`. Se nada mudou, a etapa é pulada.
 Use `--force`/`--no-cache` para refazer.
 
+O cache incremental é separado do estado de retomada (`--keep-working`, em
+`OUT-WEB-BIRD/<escopo>/.state/`): o cache evita repetir trabalho quando os insumos
+são os mesmos em uma nova execução; o estado registra quais etapas já terminaram e
+serve para retomar após uma parada inesperada.
+
 ## Bird Final Findings
 
 O wrapper padrão é:
@@ -706,7 +801,7 @@ Flags:
 --deep-max-chars 400000 # caracteres por arquivo na análise profunda
 ```
 
-Saída no JSON (`<target>-bird-ai-findings.json`):
+Saída no JSON (`OUT-WEB-BIRD/<escopo>/<escopo>-bird-ai-findings.json`):
 
 ```text
 deep_analysis.summary   → files, by_kind, by_theme, by_risk_band, technologies,
@@ -792,18 +887,27 @@ Mesmo com limites menores, a extração determinística dos arquivos textuais ú
 Se os outputs já existem e você quer apenas reconstruir o HTML:
 
 ```bash
-./tool-web-dashboard.sh
+./BIRD-TOOL-WEB.sh --only dashboard --scope exemplo.com.br
+# ou equivalentes:
+./BIRD-TOOL-WEB.sh --remake-dashboard --scope exemplo.com.br
+./tool-web-dashboard.sh --scope exemplo.com.br
 ```
 
-Se a IA já terminou, os arquivos `dashboard/assets/ai-data.js` e `dashboard/assets/ai-status.js` alimentam o menu `IA Findings`.
+O `--scope` é obrigatório nesse modo. O dashboard reúne todos os dados do escopo,
+inclusive de etapas que tenham rodado separadamente. Se a IA já terminou, o
+`<escopo>-bird-ai-findings.json` é lido e `dashboard/assets/ai-data.js` /
+`ai-status.js` são reconstruídos; score e enriquecimento também são refeitos a
+partir de `<escopo>-scores.json` e `<escopo>-enrich.json`.
 
 ## Boas práticas de execução
 
-- Use um domínio por execução em `target.txt`.
+- Use um domínio por execução em `target.txt` ou passe `--scope DOMÍNIO`.
+- Depois de uma parada inesperada, retome com `--keep-working --scope DOMÍNIO` em vez de recomeçar do zero.
+- Para rodar uma etapa isolada, prefira `--only ETAPA --scope DOMÍNIO`; o orquestrador confere as dependências antes de executar.
 - Apague ou arquive outputs antigos quando quiser uma rodada completamente limpa.
 - Ajuste os limites da IA conforme o tamanho do escopo.
 - Use `--full-http-methods` somente quando houver autorização explícita para métodos potencialmente sensíveis.
-- Revise o log da IA em `OUT-WEB-BIRD/<target>/<target>-bird-ai.log` quando o menu demorar a ser liberado.
+- Revise o log da IA em `OUT-WEB-BIRD/<escopo>/<escopo>-bird-ai.log` quando o menu demorar a ser liberado.
 
 ## Aviso
 

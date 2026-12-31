@@ -13,7 +13,6 @@ OUT_DIR="${SCRIPT_DIR}/OUT-WEB-BIRD"
 DASHBOARD_DIR="${SCRIPT_DIR}/dashboard"
 ASSETS_DIR="${DASHBOARD_DIR}/assets"
 SHODAN_API_KEY="${SHODAN_API_KEY:-}"
-SCOPE_FILE="${OUT_DIR}/.current-scope"
 PRIMARY_DOMAIN=""
 REPORT_TITLE="W-BRID"
 AI_ENABLED="${BIRD_AI_ENABLED:-0}"
@@ -23,6 +22,30 @@ log_info() { echo -e "${BLUE}[INFO]${NC} $1"; }
 log_success() { echo -e "${GREEN}[SUCCESS]${NC} $1"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
+
+# Escopo explícito: o dashboard não adivinha mais o escopo por target.txt/.current-scope.
+EXPLICIT_SCOPE=""
+usage_dashboard() {
+    cat <<'EOF'
+Uso: ./tool-web-dashboard.sh --scope DOMÍNIO
+
+  --scope DOMÍNIO   escopo/apex do relatório (obrigatório; evita confundir
+                    subdomínios de target.txt com o escopo)
+  -h, --help        esta ajuda
+
+O dashboard lê TODO o conteúdo de OUT-WEB-BIRD dentro do escopo informado:
+saídas das ferramentas, craftjs, final findings, nuclei, webchecks, IA,
+score, enriquecimento e histórico.
+EOF
+}
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --scope) EXPLICIT_SCOPE="${2:-}"; shift 2 ;;
+        --scope=*) EXPLICIT_SCOPE="${1#*=}"; shift ;;
+        -h|--help) usage_dashboard; exit 0 ;;
+        *) log_warn "argumento ignorado: $1 (use --help)"; shift ;;
+    esac
+done
 
 # Try to get Shodan API Key from file if not in environment
 if [[ -z "$SHODAN_API_KEY" && -f "$HOME/.shodan-api" ]]; then
@@ -51,34 +74,22 @@ extract_base_domain() {
 
 build_scope() {
     > "$SCOPE_DOMAINS_FILE"
-    local saved_scope=""
-    if [[ -s "$SCOPE_FILE" ]]; then
-        saved_scope=$(head -n 1 "$SCOPE_FILE" | sed -E 's#^https?://##;s#/.*$##;s/:.*$//' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
-    fi
-    # fallback: target.txt do projeto (evita dashboard "ESCOPO" vazio)
-    if [[ -z "$saved_scope" && -s "${SCRIPT_DIR}/target.txt" ]]; then
-        saved_scope=$(head -n 1 "${SCRIPT_DIR}/target.txt" | sed -E 's#^[A-Za-z][A-Za-z0-9+.-]*://##;s#/.*$##;s#:.*$##' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
-    fi
-    [[ -n "$saved_scope" ]] && echo "$saved_scope" > "$SCOPE_DOMAINS_FILE"
-    if [[ ! -s "$SCOPE_DOMAINS_FILE" ]]; then
-    for target_dir in "$OUT_DIR"/*/; do
-        [[ ! -d "$target_dir" ]] && continue
-        local target=$(basename "$target_dir")
-        [[ "$target" == "Host" || "$target" == "host" || ! "$target" =~ \. ]] && continue
-        extract_base_domain "$target" >> "$SCOPE_DOMAINS_FILE"
-    done
-    fi
-    sort -u "$SCOPE_DOMAINS_FILE" -o "$SCOPE_DOMAINS_FILE"
-    PRIMARY_DOMAIN=$(head -n 1 "$SCOPE_DOMAINS_FILE")
-    if [[ -z "$PRIMARY_DOMAIN" ]]; then
-        log_error "Escopo vazio: nenhum domínio em OUT-WEB-BIRD/.current-scope, target.txt ou pastas de alvo."
-        log_error "Rode o fluxo (./BIRD-TOOL-WEB.sh) ou preencha target.txt antes de gerar o relatório."
+    local scope="${EXPLICIT_SCOPE:-${BIRD_SCOPE_DOMAIN:-}}"
+    if [[ -z "$scope" ]]; then
+        log_error "Informe o escopo manualmente: ./tool-web-dashboard.sh --scope exemplo.com.br"
+        log_error "O dashboard não usa target.txt/.current-scope para adivinhar o escopo."
         exit 1
     fi
-    [[ $(wc -l < "$SCOPE_DOMAINS_FILE" | tr -d ' ') -gt 1 ]] && PRIMARY_DOMAIN="MULTI-SCOPE"
+    scope=$(printf '%s' "$scope" | sed -E 's#^[A-Za-z][A-Za-z0-9+.-]*://##; s#/.*$##; s#:.*$##' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' | sed -E 's/^\.+//; s/\.+$//')
+    if [[ -z "$scope" ]]; then
+        log_error "Escopo inválido."
+        exit 1
+    fi
+    echo "$scope" > "$SCOPE_DOMAINS_FILE"
+    PRIMARY_DOMAIN="$scope"
     REPORT_TITLE="W-BRID - ${PRIMARY_DOMAIN}"
     export OUT_DIR DASHBOARD_DIR PRIMARY_DOMAIN REPORT_TITLE
-    log_info "Escopo: $(cat "$SCOPE_DOMAINS_FILE" | tr '\n' ', ' | sed 's/,$//')"
+    log_info "Escopo: $PRIMARY_DOMAIN"
 }
 
 is_in_scope() {
@@ -116,6 +127,49 @@ URLS_FILE="${TEMP_DIR}/urls_clean.txt"
 CRAFTJS_FILE="${TEMP_DIR}/craftjs_parsed.json"
 FINAL_FINDINGS_FILE="${TEMP_DIR}/final_findings.jsonl"
 SHODAN_CACHE="${TEMP_DIR}/shodan_cache"
+
+has_scope_data() {
+    local d name f
+    [[ -s "$SUBS_FILE" || -s "$URLS_FILE" ]] && return 0
+    for d in "$OUT_DIR"/*/; do
+        [[ -d "$d" ]] || continue
+        name=$(basename "$d")
+        is_in_scope "$name" || continue
+        f=$(find "$d" -maxdepth 1 -type f -size +0c -print -quit 2>/dev/null)
+        [[ -n "$f" ]] && return 0
+    done
+    return 1
+}
+
+sync_assets_from_out() {
+    local scope_dir="${OUT_DIR}/${PRIMARY_DOMAIN}"
+    python3 - "$scope_dir" "$ASSETS_DIR" <<'PYASSETS'
+import json, sys
+from pathlib import Path
+
+scope_dir = Path(sys.argv[1])
+assets = Path(sys.argv[2])
+assets.mkdir(parents=True, exist_ok=True)
+name = scope_dir.name
+
+def load(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+
+def js(value):
+    return json.dumps(value, ensure_ascii=False).replace("</", "<\\/")
+
+data = load(scope_dir / f"{name}-enrich.json") if scope_dir.is_dir() else None
+entries = data.get("entries") if isinstance(data, dict) and isinstance(data.get("entries"), dict) else {}
+(assets / "enrich.js").write_text("window.WBRID_ENRICH=" + js(entries) + ";\n", encoding="utf-8")
+
+data = load(scope_dir / f"{name}-scores.json") if scope_dir.is_dir() else None
+scores = data.get("scores") if isinstance(data, dict) and isinstance(data.get("scores"), dict) else {}
+(assets / "scores.js").write_text("window.WBRID_SCORES=" + js(scores) + ";\n", encoding="utf-8")
+PYASSETS
+}
 
 process_all_data() {
     log_info "Processando TODO o conteúdo de OUT-WEB-BIRD..."
@@ -195,7 +249,7 @@ process_all_data() {
                         fi
                     done ;;
 
-                *-hakrawler|*-s-hakrawler|*-URL-*|*-FULL-URLs)
+                *-hakrawler|*-s-hakrawler|*-URL-*|*-FULL-URLs|*-HARVEST-URLS)
                     grep -E '^https?://' "$file" 2>/dev/null >> "$urls_raw" ;;
 
                 *-bird-craftjs|*-bird-crafjs)
@@ -1097,7 +1151,7 @@ print('</div></div>')
 " >> "${DASHBOARD_DIR}/subdomains.html"
 
     cat >> "${DASHBOARD_DIR}/subdomains.html" <<'EOFHTML'
-</div><script src="assets/ai-data.js"></script><script src="assets/scan-data.js"></script><script src="assets/script.js"></script><script>
+</div><script src="assets/scores.js"></script><script src="assets/ai-data.js"></script><script src="assets/scan-data.js"></script><script src="assets/script.js"></script><script>
 document.addEventListener('DOMContentLoaded',()=>{const S=window.WBRID_SCORES||{};document.querySelectorAll('.score-cell').forEach(cell=>{const s=S[String(cell.dataset.host||'').toLowerCase()];if(!s){cell.textContent='—';return}const color=s.score>=70?'#f87171':s.score>=45?'#fb923c':s.score>=25?'#fbbf24':'#60a5fa';cell.innerHTML=`<strong style="color:${color}">${s.score}</strong><br><small>${esc(s.band||'')}</small>`;cell.title=(s.reasons||[]).join(' · ')})});
 function wbCopyScan(key){const d=window.WBRID_SCAN_DATA||{};const v=(key==='nmap')?(d.nmap||''):(key==='nmap_open')?(d.nmap_open||''):(Array.isArray(d[key])?d[key].join('\n'):'');if(v)wbCopy(v);}
 document.addEventListener('DOMContentLoaded',()=>{const data=window.WBRID_AI_DATA||{},rows=Array.isArray(data.infrastructure)?data.infrastructure:[],byHost={};rows.forEach(item=>{const host=String(item.host||'').toLowerCase();if(host)(byHost[host]||(byHost[host]=[])).push(item)});document.querySelectorAll('.ai-infra-cell').forEach(cell=>{const items=byHost[String(cell.dataset.host||'').toLowerCase()]||[];cell.textContent='';if(!items.length){cell.textContent=data.status==='ready'?'—':'aguardando IA';return}items.slice(0,4).forEach(item=>{const line=document.createElement('div'),provider=document.createElement('strong'),detail=document.createElement('small');provider.textContent=item.provider||'Provedor detectado';detail.textContent=`${item.type||''}${item.ip?' · '+item.ip:''}`;detail.style.display='block';detail.style.color='#64748b';line.append(provider,detail);line.title=item.evidence||'';line.style.marginBottom='.35rem';cell.appendChild(line)})})});
@@ -1744,7 +1798,31 @@ EOFHTML
 }
 
 generate_ai_assets() {
-    if [[ "$AI_ENABLED" =~ ^(1|s|S|y|Y)$ ]]; then
+    local ai_json="${OUT_DIR}/${PRIMARY_DOMAIN}/${PRIMARY_DOMAIN}-bird-ai-findings.json"
+    if [[ -s "$ai_json" ]]; then
+        # O dashboard separado também cataloga a IA já executada.
+        python3 - "$ai_json" "${ASSETS_DIR}" <<'PYAIDATA'
+import json, sys
+from pathlib import Path
+
+source = Path(sys.argv[1])
+assets = Path(sys.argv[2])
+try:
+    data = json.loads(source.read_text(encoding="utf-8", errors="replace"))
+except Exception:
+    data = {"status": "error", "error": "saída da IA inválida"}
+if not isinstance(data, dict):
+    data = {"status": "error", "error": "saída da IA inválida"}
+status = data.get("status") or "ready"
+data["status"] = status
+serialized = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+(assets / "ai-data.js").write_text("window.WBRID_AI_DATA=" + serialized + ";\n", encoding="utf-8")
+(assets / "ai-status.js").write_text(
+    "window.WBRID_AI_STATUS=" + json.dumps({"status": status}, ensure_ascii=False) + ";\n",
+    encoding="utf-8",
+)
+PYAIDATA
+    elif [[ "$AI_ENABLED" =~ ^(1|s|S|y|Y)$ ]]; then
         echo 'window.WBRID_AI_STATUS={status:"pending"};' > "${ASSETS_DIR}/ai-status.js"
         echo 'window.WBRID_AI_DATA={status:"pending",findings:[],api_endpoints:[],infrastructure:[],technologies:[],coverage:{}};' > "${ASSETS_DIR}/ai-data.js"
     else
@@ -1819,18 +1897,22 @@ main() {
     echo "================================================"
     echo ""
 
-    mkdir -p "$DASHBOARD_DIR" "$ASSETS_DIR"
-
     if [[ ! -d "$OUT_DIR" ]]; then
         log_error "Diretório OUT-WEB-BIRD não encontrado"
         exit 1
     fi
 
-    # 1. Scope
+    # 1. Scope (obrigatório; valida antes de criar qualquer diretório de saída)
     build_scope
+    mkdir -p "$DASHBOARD_DIR" "$ASSETS_DIR"
 
     # 2. Process data
     process_all_data
+    if ! has_scope_data; then
+        log_error "Nenhum dado em OUT-WEB-BIRD para o escopo ${PRIMARY_DOMAIN}."
+        log_error "Rode alguma etapa antes: ./BIRD-TOOL-WEB.sh --only <etapa> --scope ${PRIMARY_DOMAIN}"
+        exit 1
+    fi
 
     # 3. DNS validation
     validate_subdomains
@@ -1842,7 +1924,7 @@ main() {
     log_info "Gerando páginas HTML..."
     generate_css
     generate_js
-    [[ -f "${ASSETS_DIR}/enrich.js" ]] || echo 'window.WBRID_ENRICH={};' > "${ASSETS_DIR}/enrich.js"
+    sync_assets_from_out
     generate_ai_assets
     generate_index
     generate_subdomains_page
